@@ -129,10 +129,11 @@ lines that commit had to change?
 | werkzeug | 364 / 373 | 87% |
 | flask | 124 / 128 | 81% |
 
-**Live pull requests.** Every open, non-draft PR updated in the last 30 days that touches Python, at its latest commit,
-across Prefect, fastapi, pydantic, pydantic-settings, huggingface_hub, click and flask: 106 PRs, nothing posted. No verified
-break. The one false flag (fastapi #16236 removes `APIRouter.app` because Starlette's `Router`, an external base class,
-provides it) became a rule, as did every false positive found on the way.
+**Live pull requests.** Every open, non-draft PR updated since 2026-11-08 that touches Python, at its latest commit,
+across Prefect, fastapi, pydantic, pydantic-settings, huggingface_hub, click and flask, rules only (2026-12-08): 136 PRs,
+nothing posted. No verified break and one item for a person. In an earlier sweep the one false flag (fastapi #16236
+removes `APIRouter.app` because Starlette's `Router`, an external base class, provides it) became a rule, as did every
+false positive found on the way.
 
 **Fixes.** Hiding one file's edits from its commit and asking for a fix: on click, 11 of 13 files got a fix that holds up to
 *runs*. Few match the author's edit exactly — most are working alternatives — and every rejection inspected was right

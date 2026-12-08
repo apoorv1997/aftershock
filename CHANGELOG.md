@@ -2,6 +2,17 @@
 
 ## 0.1.1
 
+- `pr-check` no longer reports ✅ for a break it found or a check it did not run:
+  - The route check compared against the branch the pull request replaces, so it never reported a removed route, and a
+    pip install lacked the script it called.
+  - A required setting the chart does not set now counts as a break, when the pull request is what leaves it unset. If the
+    chart uses `envFrom`, it is left for a person.
+  - Broken named-query calls now count in the headline.
+  - A pull request that cannot be fetched, a crashed diff, a removed package or a crashed lens is reported as unchecked.
+  - A force-pushed pull request is read at its new head, not the copy fetched earlier.
+- `api-impact` stops with an error when griffe cannot compare the two versions, instead of reporting no findings.
+- A route constant no longer counts its own definition as a use, and a settings class that only tests define requires
+  nothing.
 - Fewer look-alikes left for review: a builtin (`open`, `set`), a stdlib module (`import inspect`) or a function's local
   variable no longer matches a library's same-named module-level object. On Prefect's history, review spans fall from
   1407 to 343 with no true break lost.
