@@ -221,6 +221,7 @@ def settings_defaults(src: str, helpers: dict | None = None) -> dict[str, str]:
 
 
 def scan(code_root: str | pathlib.Path, chart_paths: list[str | pathlib.Path], settings_file: str | None = None) -> ConfigContract:
+    from .reach import is_test_path
     c = ConfigContract(); c.required_by_code = set()
     helpers = collect_helpers(code_root)
     for p in pathlib.Path(code_root).rglob("*.py"):
@@ -232,7 +233,8 @@ def scan(code_root: str | pathlib.Path, chart_paths: list[str | pathlib.Path], s
             continue
         c.read_by_code |= set(_GETENV.findall(src))
         if "BaseSettings" in src or "env_prefix" in src or re.search(r"(^|/)(config|settings)\w*\.py$", str(p)):
-            c.read_by_code |= settings_keys(src, c.required_by_code, helpers)   # pydantic settings anywhere in the tree, no --settings needed
+            required = set() if is_test_path(str(p.relative_to(code_root))) else c.required_by_code
+            c.read_by_code |= settings_keys(src, required, helpers)   # pydantic settings anywhere in the tree, no --settings needed
     if settings_file:
         c.read_by_code |= set(_SETTINGS_FIELD.findall(pathlib.Path(settings_file).read_text(errors="replace")))
         c.read_by_code |= settings_keys(pathlib.Path(settings_file).read_text(errors="replace"), c.required_by_code)

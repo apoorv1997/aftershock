@@ -97,13 +97,21 @@ def _griffe_exe() -> str:
     return str(local) if local.exists() else (shutil.which("griffe") or "griffe")
 
 
+class DiffFailed(RuntimeError):
+    """griffe could not compare the two versions."""
+
+
 def griffe_findings(package: str, old_ref: str, new_ref: str, cwd: str, search: str | None = None,
-                    timeout: float | None = None) -> list[Finding]:
+                    timeout: float | None = None, strict: bool = False) -> list[Finding]:
+    """With `strict`, a griffe crash raises DiffFailed rather than looking like "nothing changed"."""
     cmd = [_griffe_exe(), "check", package, "-a", old_ref, "-b", new_ref, "-f", "oneline", "--no-color"]
     if search:
         cmd += ["-s", search]
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
     # griffe prints findings on stderr and exits 1 when it finds breakages
+    if strict and r.returncode and "Traceback (most recent call last)" in r.stderr:
+        reason = r.stderr.strip().splitlines()[-1][:200]
+        raise DiffFailed(f"griffe could not compare {package} {old_ref} -> {new_ref}: {reason}")
     return parse_oneline(r.stdout + "\n" + r.stderr)
 
 

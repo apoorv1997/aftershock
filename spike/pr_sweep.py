@@ -19,7 +19,10 @@ def main():
     rows = []
     for name in names:
         slug = est["repos"][name]["slug"]
-        prs = json.loads(subprocess.run(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "300", "--json", "number,title,updatedAt,isDraft,files,headRefOid"], capture_output=True, text=True).stdout or "[]")
+        listed = subprocess.run(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "300", "--json", "number,title,updatedAt,isDraft,files,headRefOid"], capture_output=True, text=True)
+        if listed.returncode:
+            sys.exit(f"could not list pull requests of {slug}: {listed.stderr.strip()[-300:]}")
+        prs = json.loads(listed.stdout)
         prs = [p for p in prs if not (a.no_drafts and p["isDraft"]) and not (a.updated_since and p["updatedAt"][:10] < a.updated_since)
                and not (a.python_only and not any(f["path"].endswith(".py") for f in p.get("files") or []))]
         i, n = map(int, a.shard.split("/"))

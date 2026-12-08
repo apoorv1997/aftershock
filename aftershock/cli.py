@@ -10,7 +10,10 @@ from . import rules, budget, config_contract, contracts, evidence, explain as ex
 
 
 def api_impact(a):
-    findings = contracts.griffe_findings(a.package, a.old, a.new, cwd=a.lib, search=a.search)
+    try:
+        findings = contracts.griffe_findings(a.package, a.old, a.new, cwd=a.lib, search=a.search, strict=True)
+    except contracts.DiffFailed as e:
+        sys.exit(f"aftershock: {e}")
     exports = contracts.package_exports(a.lib, a.package, a.old, a.search)
     print(f"Contract diff {a.package} {a.old} -> {a.new}: {len(findings)} findings")
     pkg_dir = f"{a.search + '/' if a.search else ''}{a.package}"
@@ -259,7 +262,7 @@ def main(argv=None):
     k.add_argument("--pr", type=int, required=True); k.add_argument("--post", action="store_true")
     k.add_argument("--only-breaks", action="store_true", help="post only when something breaks; remove an earlier comment of ours if nothing does")
     k.add_argument("--budget-usd", type=float, default=0.02); k.add_argument("--max-lines", type=int, default=12)
-    k.add_argument("--aftershock", default=sys.argv[0]); k.add_argument("--python", default=sys.executable)
+    k.add_argument("--aftershock", default=sys.argv[0]); k.add_argument("--python", help="unused; accepted so older commands still run")
     k.set_defaults(fn=prcheck.run)
     a = p.parse_args(argv)
     a.fn(a)

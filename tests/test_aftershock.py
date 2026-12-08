@@ -1164,3 +1164,167 @@ def test_cli_reports_its_version(capsys):
     with pytest.raises(SystemExit):
         cli.main(["--version"])
     assert capsys.readouterr().out.strip() == f"aftershock {__version__}"
+
+
+# --- pr-check end to end: tiny repositories, no network ---
+
+def _git(path, *args):
+    import subprocess
+    return subprocess.run(["git", "-C", str(path), "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                          check=True, capture_output=True, text=True).stdout
+
+
+def _write(root, files):
+    for name, text in files.items():
+        f = root / name
+        if text is None:
+            f.unlink()
+            continue
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(textwrap.dedent(text))
+
+
+def _estate(tmp_path, repos, change, **sections):
+    """One origin and clone per repository, `change` as pull request 1 of `api`, and the manifest for them."""
+    import json, subprocess
+    manifest = {"repos": {}, **sections}
+    for name, files in repos.items():
+        origin, clone = tmp_path / f"{name}.git", tmp_path / name
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
+        _git(clone, "checkout", "-q", "-b", "main")
+        _write(clone, files)
+        _git(clone, "add", "-A"); _git(clone, "commit", "-q", "-m", "base"); _git(clone, "push", "-q", "origin", "main")
+        manifest["repos"][name] = {"slug": f"o/{name}", "path": str(clone), "default": "main"}
+    api = tmp_path / "api"
+    _git(api, "checkout", "-q", "-b", "pr")
+    _write(api, change)
+    _git(api, "add", "-A"); _git(api, "commit", "-q", "-m", "change"); _git(api, "push", "-q", "origin", "pr:refs/pull/1/head")
+    _git(api, "checkout", "-q", "main")
+    path = tmp_path / "estate.json"
+    path.write_text(json.dumps(manifest))
+    return path
+
+
+def _pr_check(estate, monkeypatch, capsys, pr=1):
+    from aftershock import cli, prcheck
+    real = prcheck.sh
+    monkeypatch.setattr(prcheck, "sh", lambda *a, **k: "" if a[0] == "gh" else real(*a, **k))
+    code = 0
+    try:
+        cli.main(["pr-check", "--estate", str(estate), "--repo", "api", "--pr", str(pr)])
+    except SystemExit as e:
+        code = e.code
+    return capsys.readouterr().out, code
+
+
+_ROUTE = 'from fastapi import FastAPI\napp = FastAPI()\n\n@app.get("/api/{}/list")\ndef users(): ...\n'
+_ROUTES = {"routes": {"services": ["api"], "consumers": ["ui"]}}
+
+
+def test_pr_check_reports_a_route_the_pr_removes(tmp_path, monkeypatch, capsys):
+    estate = _estate(tmp_path, {"api": {"app.py": _ROUTE.format("users")}, "ui": {"client.ts": 'fetch("/api/users/list");\n'}},
+                     {"app.py": _ROUTE.format("members")}, **_ROUTES)
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "[verdict] break breaks=1" in out
+    assert "`client.ts:1`" in out
+
+
+def test_pr_check_a_stale_route_constant_is_for_a_person(tmp_path, monkeypatch, capsys):
+    ui = {"client.ts": 'export const API = {\n  users: "/api/users/list",\n};\n'}
+    estate = _estate(tmp_path, {"api": {"app.py": _ROUTE.format("users")}, "ui": ui}, {"app.py": _ROUTE.format("members")}, **_ROUTES)
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "[verdict] look breaks=0 looks=1" in out
+
+
+_SETTINGS = "from pydantic_settings import BaseSettings\n\nclass Settings(BaseSettings):\n    name: str = 'a'\n"
+_CHARTS = {"charts": {"repo": "deploy", "apps": {"api": {"code_repo": "api", "code_sub": "", "chart": "charts/api"}}}}
+
+
+def _settings_estate(tmp_path, before, after, template="kind: Deployment\n"):
+    deploy = {"charts/api/values.yaml": "env: {}\n", "charts/api/templates/app.yaml": template}
+    return _estate(tmp_path, {"api": {"settings.py": before}, "deploy": deploy}, {"settings.py": after}, **_CHARTS)
+
+
+def test_pr_check_a_newly_required_unset_setting_is_a_break(tmp_path, monkeypatch, capsys):
+    estate = _settings_estate(tmp_path, _SETTINGS, _SETTINGS + "    payments_url: str\n")
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "[verdict] break breaks=1" in out
+    assert "PAYMENTS_URL" in out and "nothing in the estate breaks" not in out
+    assert "the default applies" not in out
+
+
+def test_pr_check_a_setting_unset_before_the_pr_is_not_blamed_on_it(tmp_path, monkeypatch, capsys):
+    before = _SETTINGS + "    payments_url: str\n"
+    estate = _settings_estate(tmp_path, before, before + "    retries: int = 3\n")
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "breaks=0" in out
+    assert "already unset before this PR" in out
+
+
+def test_pr_check_a_chart_with_envfrom_leaves_the_setting_for_a_person(tmp_path, monkeypatch, capsys):
+    template = "envFrom:\n  - secretRef:\n      name: api-secrets\n"
+    estate = _settings_estate(tmp_path, _SETTINGS, _SETTINGS + "    payments_url: str\n", template)
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "[verdict] look breaks=0 looks=1" in out
+
+
+def test_pr_check_a_crashed_check_is_not_clean(tmp_path, monkeypatch, capsys):
+    estate = _settings_estate(tmp_path, _SETTINGS, _SETTINGS + "    payments_url: str\n")
+
+    def boom(*a, **k):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(config_contract, "scan", boom)
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "[verdict] unchecked" in out and "check did not run" in out
+    assert "nothing in the estate breaks" not in out
+
+
+def test_pr_check_counts_a_broken_named_query_call(tmp_path, monkeypatch, capsys):
+    client = 'class C:\n    def go(self, ids):\n        return self._fetch_named("q_orders", {"ids_in": ids}, "t")\n'
+    estate = _estate(tmp_path, {"api": {"queries/orders.py": "def q_orders(connector, ids_in): ...\n"}, "reports": {"client.py": client}},
+                     {"queries/orders.py": "def q_orders(connector, ids_in, region): ...\n"},
+                     named_queries={"registry_repo": "api", "registry_path": "queries", "consumers": ["reports"]})
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "[verdict] break breaks=1" in out
+    assert "`client.py:3`" in out
+
+
+def test_pr_check_an_unfetchable_pr_is_not_clean(tmp_path, monkeypatch, capsys):
+    estate = _estate(tmp_path, {"api": {"a.py": "x = 1\n"}}, {"a.py": "x = 2\n"})
+    out, code = _pr_check(estate, monkeypatch, capsys, pr=999)
+    assert code == 2 and "[verdict] unchecked" in out
+    assert "nothing in the estate breaks" not in out
+
+
+def test_pr_check_a_removed_package_is_not_clean(tmp_path, monkeypatch, capsys):
+    estate = _estate(tmp_path, {"api": {"pkg/__init__.py": "def f(a): ...\n"}}, {"pkg/__init__.py": None})
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "[verdict] unchecked" in out
+    assert "no public-API change" not in out
+
+
+def test_pr_check_a_new_package_has_nothing_to_compare(tmp_path, monkeypatch, capsys):
+    estate = _estate(tmp_path, {"api": {"a.py": "x = 1\n"}}, {"pkg/__init__.py": "def f(a): ...\n"})
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "[verdict] clean" in out and "new package" in out
+
+
+def test_settings_required_only_by_tests_are_not_required(tmp_path):
+    _write(tmp_path, {"tests/test_settings.py": _SETTINGS + "    fake_key: str\n"})
+    assert "FAKE_KEY" not in config_contract.scan(tmp_path, []).required_by_code
+
+
+def test_pr_check_reads_the_new_head_of_a_force_pushed_pr(tmp_path, monkeypatch, capsys):
+    estate = _estate(tmp_path, {"api": {"app.py": _ROUTE.format("users")}, "ui": {"client.ts": 'fetch("/api/users/list");\n'}},
+                     {"app.py": _ROUTE.format("users") + "# first push\n"}, **_ROUTES)
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "[verdict] clean" in out
+    api = tmp_path / "api"
+    _git(api, "checkout", "-q", "pr")
+    _write(api, {"app.py": _ROUTE.format("members")})
+    _git(api, "commit", "-q", "-a", "--amend", "-m", "rewritten")
+    _git(api, "push", "-q", "-f", "origin", "pr:refs/pull/1/head")
+    out, _ = _pr_check(estate, monkeypatch, capsys)
+    assert "[verdict] break breaks=1" in out

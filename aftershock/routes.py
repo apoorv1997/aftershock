@@ -194,7 +194,7 @@ def matchable(path: str) -> bool:
 _MAP_ENTRY = re.compile(r"^\s*([A-Za-z_]\w*)\s*:\s*['\"`]")   # `signIn: "/auth/login",` inside an endpoint map
 
 
-def _referenced_elsewhere(root: pathlib.Path, key: str, own: pathlib.Path, exts) -> bool:
+def _referenced_elsewhere(root: pathlib.Path, key: str, own: pathlib.Path, own_line: int, exts) -> bool:
     """Does `key` appear anywhere in the tree other than its own definition line? A map entry nothing names
     is a stale constant, not a call (a UI map keeps `signIn: "/auth/login"` after the route is gone)."""
     pat = re.compile(rf"\b{re.escape(key)}\b")
@@ -205,8 +205,9 @@ def _referenced_elsewhere(root: pathlib.Path, key: str, own: pathlib.Path, exts)
             text = f.read_text(errors="replace")
         except OSError:
             continue
-        n = len(pat.findall(text))
-        if n > (1 if f == own else 0):
+        if f == own:
+            text = "\n".join(l for i, l in enumerate(text.splitlines(), 1) if i != own_line)
+        if pat.search(text):
             return True
     return False
 
@@ -232,6 +233,6 @@ def consumers(consumer_root: str | pathlib.Path, paths: list[str], exts=(".ts", 
             for p, pat in pats.items():
                 if pat.search(line):
                     m = _MAP_ENTRY.match(line)
-                    note = "  [stale constant: never referenced]" if m and not _referenced_elsewhere(root, m.group(1), f, exts) else ""
+                    note = "  [stale constant: never referenced]" if m and not _referenced_elsewhere(root, m.group(1), f, i, exts) else ""
                     hits[p].append((str(f.relative_to(root)), i, line.strip()[:140] + note))
     return hits
