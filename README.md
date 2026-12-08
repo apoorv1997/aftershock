@@ -41,6 +41,9 @@ Verified consequence (1 in production code, 0 in tests):
 The elided lines are the spend summary and 14 advisory rows for parameters whose defaults changed, which only a person can
 judge. Add `--format md` to get the same report as a PR comment.
 
+A type checker can catch this one too, if it checks the script and reports missing imports. At that commit, Prefect's CI
+type-checked only `src/` and no workflow ran the script, so nothing flagged it.
+
 ## Install
 
 ```bash
