@@ -6,7 +6,7 @@ This finds the other kind: a later PR that repairs what an earlier PR broke. Two
   ref    the fixer's title/body cites the earlier PR (#N) and reads like a fix / revert / follow-up
   blame  the fixer is a fix-type PR whose removed lines were written by one recent earlier PR
 Output: one JSON line per pair {fixer, breaker, kind, evidence}; pass --out. Needs `gh` and a local clone
-with the merge commits fetched. Results name private PRs — keep them out of the public repo."""
+with the merge commits fetched. Results quote pull requests, so do not commit those of a private repository."""
 from __future__ import annotations
 
 import argparse, collections, json, re, subprocess

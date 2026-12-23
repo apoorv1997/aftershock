@@ -21,17 +21,50 @@ Findings that changed the design:
    positional move (the consumer never passes the moved keyword), and a removed `click.parser.Option`
    was being matched against `click.Option` (= `click.core.Option`) by both the label and the evidence.
    Both moved into deterministic code (`aftershock/positional.py`, `reach.resolve`).
-3. Thresholds: REACH_YES 0.8, REACH_NO 0.4, BREAK_AUTO 0.8. Supported by the data above; re-run
+3. First thresholds: REACH_YES 0.8, REACH_NO 0.4, BREAK_AUTO 0.8 (current ones below). Re-run
    `spike/calibrate.py` after any change to the questions, the renderer, or the model version.
 
 Cost: ~200 requests, ~$0.006.
 
-## Thresholds, later revision
+## Cutoffs, public data only (2026-12-23)
 
-Pooled with 44 model-judged spans from an unpublished repository-history benchmark (truth = each commit's own diff; 92
-spans in all), the thresholds moved to REACH_YES **0.7**, REACH_NO **0.4**, BREAK_AUTO **0.8**: every observation at or
-above 0.7 was truly reached, none below 0.4 was, and every truly reached span was answered at break confidence >= 0.9.
-The sections below re-check the engine on public repositories' histories, which anyone can reproduce.
+REACH_YES **0.7**, REACH_NO **0.4**, BREAK_AUTO **0.8**. Re-derived on public repositories only; earlier evidence was
+discarded. Data: the httpx and click sets above, plus the histories of click, flask, werkzeug, fastapi, pydantic,
+huggingface_hub and Prefect (the pandas commits in range gave no spans). Truth is the commit's own diff.
+
+**Upper cutoff.** Of 365 answers that could verify a break (receiver not ambiguous), those that said "breaks" with
+confidence >= 0.8:
+
+| reach at least | line repaired by the commit | commits |
+|---|---|---|
+| 0.5 | 32 / 33 | 9 |
+| 0.6 | 30 / 31 | 8 |
+| **0.7** | **28 / 29** | 7 |
+| 0.8 | 26 / 27 | 7 |
+| 0.9 | 8 / 8 | 4 |
+
+The one unrepaired line is a real break: werkzeug ea77ffd6 deleted the `charset` keyword two lines above the flagged call
+(`src/werkzeug/wrappers/request.py:151`). Precision alone would allow 0.5, but only 4 answers lie between 0.5 and 0.7, and
+a wrong verified break costs more than a review item, so the cutoff stays at 0.7. On the httpx and click sets, reach >= 0.7
+was truly reached 21 / 21.
+
+**Lower cutoff.** `--ask-all` also asks the model about breaks the rules proved and the commit repaired. Of 584 uses of a
+removed object or parameter, reach fell below 0.4 for 4 (0.7%) and below 0.5 for 12 (2.1%). On the httpx and click sets,
+0 of 26 answers below 0.4 were truly reached.
+
+**Break confidence.** At reach >= 0.7: 28 / 29 at 0.8, against 30 / 33 at 0.6.
+
+**Limits.** Most of the 29 come from three fastapi commits. The reach question does not fit signature changes: for "added as
+required", 19 of 23 proven breaks scored below 0.4. Rules decide those when they can; one they cannot decide may be dropped
+instead of sent to review.
+
+Reproduce, one repository at a time (about $0.12 in all; raise `--budget-usd` for large commits, or answers past the cap
+are skipped and stored as reach 0.5, confidence 0):
+
+```bash
+python spike/history_bench.py ../werkzeug werkzeug --search src --since 2023-01-01 --max-commits 40 --ask-all \
+    --budget-usd 0.05 --out spike/cal-werkzeug.jsonl
+```
 
 ## The settings-defaults row
 

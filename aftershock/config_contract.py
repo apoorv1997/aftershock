@@ -1,7 +1,7 @@
 """Code <-> deployment config contract: which env keys code reads vs which the chart sets.
 
-The cheapest cross-repo check there is, and the shape of two real incidents (a release predating its
-chart wiring; env vars set for an exporter nobody reads). Deterministic; no model."""
+Catches a release whose chart does not set a key the code now needs, and keys a chart sets that nothing reads.
+Deterministic; no model."""
 from __future__ import annotations
 
 import pathlib

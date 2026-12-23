@@ -105,25 +105,25 @@ def test_vendored_copy_and_same_library_lookalike_are_not_candidates(tmp_path: p
 
 def test_kind_changed_to_positional_only_breaks_keyword_callers():
     from aftershock import positional
-    f = contracts.parse_oneline("python/log-kit/src/logkit/tracing.py:106: start_span(name): "
+    f = contracts.parse_oneline("libs/my-lib/src/mylib/core.py:106: connect(name): "
                                 "Parameter kind was changed: positional or keyword -> positional-only")[0]
-    assert positional.kind_changed_breaks('with start_span(name="build"):\n    pass', f) is True
-    assert positional.kind_changed_breaks('with start_span("build"):\n    pass', f) is False
+    assert positional.kind_changed_breaks('with connect(name="build"):\n    pass', f) is True
+    assert positional.kind_changed_breaks('with connect("build"):\n    pass', f) is False
     assert positional.kind_changed_breaks('other(name="x")', f) is None
 
 
 def test_aliased_import_call_is_a_candidate_and_wrapper_def_is_not(tmp_path: pathlib.Path):
-    (tmp_path / "logging_config.py").write_text(textwrap.dedent("""
-        from logkit import start_span as _lk_start_span
+    (tmp_path / "my_helpers.py").write_text(textwrap.dedent("""
+        from mylib import connect as _lib_connect
 
-        def start_span(name, **tags):          # the consumer's own wrapper: not a use of the library
-            return _lk_start_span(name, **tags)
+        def connect(name, **tags):          # the consumer's own wrapper: not a use of the library
+            return _lib_connect(name, **tags)
     """))
-    (tmp_path / "pipeline.py").write_text("from logging_config import start_span\nwith start_span(name='x'):\n    pass\n")
-    f = contracts.parse_oneline("python/log-kit/src/logkit/tracing.py:106: start_span(name): "
+    (tmp_path / "pipeline.py").write_text("from my_helpers import connect\nwith connect(name='x'):\n    pass\n")
+    f = contracts.parse_oneline("libs/my-lib/src/mylib/core.py:106: connect(name): "
                                 "Parameter kind was changed: positional or keyword -> positional-only")
     spans = reach.candidates(tmp_path, f)
-    assert [(s.file, s.line) for s in spans] == [("logging_config.py", 5)]
+    assert [(s.file, s.line) for s in spans] == [("my_helpers.py", 5)]
 
 
 def test_removed_member_matches_self_inside_class_and_unknown_receivers(tmp_path: pathlib.Path):
@@ -131,14 +131,14 @@ def test_removed_member_matches_self_inside_class_and_unknown_receivers(tmp_path
     (tmp_path / "data" / "fetcher.py").write_text(textwrap.dedent("""
         class Loader:
             def run(self):
-                return self.load_daily      # inside the class: candidate, decided by rule
+                return self.load_rows      # inside the class: candidate, decided by rule
         class Other:
             def run(self):
-                return self.load_daily      # a different class's own attribute: not a candidate
+                return self.load_rows      # a different class's own attribute: not a candidate
         def use(f):
-            return f.load_daily             # unknown receiver: candidate for the model
+            return f.load_rows             # unknown receiver: candidate for the model
     """))
-    f = contracts.parse_oneline("job-runner/data/fetcher.py:0: Loader.load_daily: Public object was removed")
+    f = contracts.parse_oneline("my-service/data/fetcher.py:0: Loader.load_rows: Public object was removed")
     spans = reach.candidates(tmp_path, f)
     assert sorted((s.line, s.receiver) for s in spans) == [(4, "self"), (9, "f")]
 
@@ -237,11 +237,11 @@ def test_flag_appends_omitted_verified_locations_and_overused_review_items():
 def test_member_receiver_imported_from_another_package_is_not_a_candidate(tmp_path):
     from aftershock import reach
     from aftershock.contracts import Finding
-    f = Finding(path="services/web-api/src/web_api/config.py", line=1, symbol="ApiSettings.packaging_url",
+    f = Finding(path="services/my-web/src/my_web/config.py", line=1, symbol="Settings.base_url",
                 message="Public object was removed")
-    (tmp_path / "own.py").write_text("from web_engine.config import settings\nurl = settings.packaging_url\n")
-    (tmp_path / "theirs.py").write_text("from web_api.config import settings\nurl = settings.packaging_url\n")
-    (tmp_path / "bare.py").write_text("url = settings.packaging_url\n")
+    (tmp_path / "own.py").write_text("from other_app.config import settings\nurl = settings.base_url\n")
+    (tmp_path / "theirs.py").write_text("from my_web.config import settings\nurl = settings.base_url\n")
+    (tmp_path / "bare.py").write_text("url = settings.base_url\n")
     got = {s.file for s in reach.candidates(tmp_path, [f])}
     assert got == {"theirs.py", "bare.py"}, got
 
@@ -249,12 +249,12 @@ def test_member_receiver_imported_from_another_package_is_not_a_candidate(tmp_pa
 def test_module_level_function_through_a_local_receiver_is_not_a_candidate(tmp_path):
     from aftershock import reach
     from aftershock.contracts import Finding
-    f = Finding(path="services/auth-svc/src/auth_svc/routes/admin.py", line=0, symbol="create_user(plans)",
+    f = Finding(path="services/my-api/src/my_api/routes/admin.py", line=0, symbol="create_user(plans)",
                 message="Parameter was added as required")
     (tmp_path / "local.py").write_text("async def route(admin):\n    return await admin.create_user(name='x')\n")
-    (tmp_path / "module.py").write_text("from auth_svc.routes import admin\nadmin.create_user(name='x')\n")
-    (tmp_path / "src/auth_svc").mkdir(parents=True)
-    (tmp_path / "src/auth_svc/relative.py").write_text("from .routes import admin\nadmin.create_user(name='x')\n")
+    (tmp_path / "module.py").write_text("from my_api.routes import admin\nadmin.create_user(name='x')\n")
+    (tmp_path / "src/my_api").mkdir(parents=True)
+    (tmp_path / "src/my_api/relative.py").write_text("from .routes import admin\nadmin.create_user(name='x')\n")
     (tmp_path / "method.py").write_text("class Repo:\n    def create_user(self, name):\n        pass\n")
     got = {s.file.split("/")[-1] for s in reach.candidates(tmp_path, [f])}
     assert got == {"module.py", "relative.py"}, got
@@ -292,9 +292,9 @@ def test_keyword_findings_skip_foreign_callees_local_classes_and_non_wrappers(tm
 def test_ambiguous_member_reference_is_capped_to_review(tmp_path):
     from aftershock import reach, verify
     from aftershock.contracts import Finding
-    f = Finding(path="libs/r/src/pkg/schema.py", line=0, symbol="FieldSpec.description", message="Public object was removed")
+    f = Finding(path="libs/r/src/pkg/schema.py", line=0, symbol="Field.description", message="Public object was removed")
     (tmp_path / "own.py").write_text("class _Doc:\n    description: str = ''\n\ndef f(doc):\n    return doc.description\n")
-    (tmp_path / "lib.py").write_text("from pkg.schema import FieldSpec\nspec = FieldSpec()\nprint(spec.description)\n")
+    (tmp_path / "lib.py").write_text("from pkg.schema import Field\nspec = Field()\nprint(spec.description)\n")
     spans = {s.file: s for s in reach.candidates(tmp_path, [f])}
     assert spans["own.py"].ambiguous and not spans["lib.py"].ambiguous
     sure = verify.Verdict(0.95, "breaks_consumer", 0.99, {}, 0)
@@ -327,9 +327,9 @@ def test_removed_parameter_passed_positionally_is_a_candidate_and_decided_by_rul
 def test_same_file_constant_is_not_the_removed_library_object(tmp_path):
     from aftershock import reach
     from aftershock.contracts import Finding
-    f = Finding(path="src/web_api/utils/middleware.py", line=0, symbol="REQUEST_ID_HEADER", message="Public object was removed")
-    (tmp_path / "own.py").write_text('REQUEST_ID_HEADER = "X-Request-ID"\nv = headers.get(REQUEST_ID_HEADER)\n')
-    (tmp_path / "theirs.py").write_text("from web_api.utils.middleware import REQUEST_ID_HEADER\nv = headers.get(REQUEST_ID_HEADER)\n")
+    f = Finding(path="src/my_web/utils/middleware.py", line=0, symbol="DEFAULT_TIMEOUT", message="Public object was removed")
+    (tmp_path / "own.py").write_text('DEFAULT_TIMEOUT = 5\nv = headers.get(DEFAULT_TIMEOUT)\n')
+    (tmp_path / "theirs.py").write_text("from my_web.utils.middleware import DEFAULT_TIMEOUT\nv = headers.get(DEFAULT_TIMEOUT)\n")
     got = {s.file for s in reach.candidates(tmp_path, [f])}
     assert got == {"theirs.py"}, got
 
@@ -337,9 +337,9 @@ def test_same_file_constant_is_not_the_removed_library_object(tmp_path):
 def test_module_of_a_top_level_file_survives_the_prefix_strip():
     from aftershock import reach
     from aftershock.contracts import Finding
-    assert Finding(path="job-runner/main.py", line=0, symbol="run", message="Public object was removed").module == "main"
-    assert Finding(path="python/log-kit/src/logkit/tracing.py", line=0, symbol="x", message="m").module == "logkit.tracing"
-    assert reach.module_of("job-runner/main.py") == "main" and reach.module_of("pkg/__init__.py") == "pkg"
+    assert Finding(path="my-service/main.py", line=0, symbol="run", message="Public object was removed").module == "main"
+    assert Finding(path="libs/my-lib/src/mylib/core.py", line=0, symbol="x", message="m").module == "mylib.core"
+    assert reach.module_of("my-service/main.py") == "main" and reach.module_of("pkg/__init__.py") == "pkg"
 
 
 def test_function_scope_binding_shadows_a_removed_module_object(tmp_path):

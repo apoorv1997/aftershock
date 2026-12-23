@@ -3,7 +3,7 @@
 Two claims per candidate span, asked in one request:
   reach  (Noul)   does the consumer actually use the changed API / parameter, not a look-alike
   break  (Choice) breaks_consumer / compatible / unclear
-Thresholds are the plan's starting hypotheses; calibrate them on labelled data before trusting them."""
+Thresholds: see REACH_YES below; re-check them after any change to the questions or the evidence."""
 from __future__ import annotations
 
 import os
@@ -36,12 +36,10 @@ BREAK_CRITERIA = {
     "unclear": "the evidence does not show how the consumer uses the changed API",
 }
 
-# Calibrated on 48 rule-labelled public spans (httpx 0.28, click 8.2) and re-calibrated with 44 more from
-# an unpublished repository-history benchmark (truth = the commit's own diff); re-checked on seven public
-# libraries' histories, spike/CALIBRATION.md. Pooled, plain evidence, 92 model-judged spans: reach >= 0.7 was 64/64 truly
-# reached, [0.4,0.6) 1/2, < 0.4 0/26. Break: every truly-reached span answered at confidence >= 0.9.
-# 0.7 rather than 0.6 because the [0.6,0.7) band has no observations yet; 0.4 rather than 0.5 because
-# a false "not reached" is a silent miss while a false review item is only a cost.
+# Calibrated on public repositories only (spike/CALIBRATION.md, "Cutoffs, public data only").
+# Reach >= 0.7: 28 of the 29 breaks the model verified were lines the commit repaired in place, the other was
+# repaired two lines above. Few answers fall between 0.5 and 0.7, so the cutoff stays at 0.7.
+# Reach < 0.4: the model would have dropped 4 of 584 proven uses of a removed object or parameter.
 REACH_YES, REACH_NO = 0.7, 0.4
 BREAK_AUTO = 0.8
 

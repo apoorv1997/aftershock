@@ -24,7 +24,7 @@ class Span:
     context: str         # a few lines before, through the end of the statement
     finding: Finding
     receiver: str = ""   # for an override: the enclosing class's bases; for `x.m(...)`: the receiver `x`
-    alias: str = ""      # the callee's local name when it differs from the finding's (`_lk_start_span`)
+    alias: str = ""      # the callee's local name when it differs from the finding's (`_lib_connect`)
     ambiguous: bool = False   # member reached through an unknown receiver AND the consumer defines a same-named member itself
     resolved: bool = False    # the callee / reference resolves to the library through imports (rules may decide; else the model)
 
@@ -124,8 +124,8 @@ def module_of(rel: str) -> str:
 
 def _import_map(tree: ast.AST, rel: str = "") -> dict[str, str]:
     """Local name -> qualified name from this file's imports (`from click.parser import Option as O`).
-    Relative imports resolve against the file's own module (`from .db_metrics import X` inside
-    `pkg/providers/handlers.py` -> `pkg.providers.db_metrics.X`); one that reaches above the tree is
+    Relative imports resolve against the file's own module (`from .helpers import X` inside
+    `pkg/providers/handlers.py` -> `pkg.providers.helpers.X`); one that reaches above the tree is
     left unbound, so the name stays a bare candidate."""
     m = {}
     mod = module_of(rel).split(".") if rel else []
@@ -149,7 +149,7 @@ def _import_map(tree: ast.AST, rel: str = "") -> dict[str, str]:
 
 def _library_typed(tree: ast.AST, imports: dict[str, str], exports: dict[str, str], package: str) -> dict[str, str]:
     """Names this file binds to a library instance, with the library type when it is one type:
-    `spec = FieldSpec(...)`, `x: pkg.Client`, `def f(c: Client)`. A name bound to several types maps to ""."""
+    `c = Client(...)`, `x: pkg.Client`, `def f(c: Client)`. A name bound to several types maps to ""."""
     out: dict[str, str] = {}
     def lib_type(node):
         d = _dotted(node) if node is not None else None
@@ -352,10 +352,9 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                             own_members |= target_names(t_)
     for path in _py_files(root):
         rel = str(path.relative_to(root))
-        # a vendored copy of the library itself (`.../httpx/_api.py`) is not a consumer; 11 of 30 sampled
-        # cross-repo "consequences" were such copies
+        # a vendored copy of the library itself (`.../httpx/_api.py`) is not a consumer
         # (only for fetched GitHub trees: inside the library's own repo the package directory is the code
-        # under test, e.g. job-runner's `data/` package consumed by job-runner itself)
+        # under test, e.g. a service's own `data/` package)
         if skip_vendored and package and package in pathlib.PurePosixPath(rel).parts[:-1]:
             continue
         try:
@@ -372,7 +371,7 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
         # `from <library module> import *` (or a relative one) may bind any name, builtins included
         star_lib = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
                        and (n.level > 0 or (n.module or "").split(".")[0] == package) for n in ast.walk(tree))
-        # module-level names this file defines itself: `REQUEST_ID_HEADER = "X-Request-ID"` is not the
+        # module-level names this file defines itself: `DEFAULT_TIMEOUT = 5` is not the
         # library's constant of the same name
         def _module_scope(stmts):
             """Statements at module scope, descending into if/try/with/for blocks but never into defs or classes."""
@@ -418,10 +417,10 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                     # a local variable of the enclosing function: `start = info.get("start")`
                     if "." not in obj and shadowed(ref_node, head_):
                         return False
-            # a module-level object reached through a receiver (`admin.create_user(...)`): the receiver must
-            # be the library itself (`import httpx; httpx.create_ssl_context`, `from pkg.routes import admin`).
-            # A local object's method of the same name is not it (`AdminService.update_user` is not the module
-            # function `pkg.routes.admin.update_user`). A name bound by a relative import cannot be resolved,
+            # a module-level object reached through a receiver (`users.create(...)`): the receiver must
+            # be the library itself (`import httpx; httpx.create_ssl_context`, `from pkg.routes import users`).
+            # A local object's method of the same name is not it (`UserStore.create` is not the module
+            # function `pkg.routes.users.create`). A name bound by a relative import cannot be resolved,
             # so it stays a candidate.
             if "." not in f.object_name and isinstance(ref_node, ast.Attribute):
                 d = _dotted(ref_node.value)
@@ -431,8 +430,8 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                 if not (r == f.module or f.module.startswith(r + ".") or (d or "").split(".")[0] in rel_names):
                     return False
             # removed objects must resolve to the finding's module. Any other name match is dropped when
-            # it resolves to a module outside the library (`from logging_config import start_span` is the
-            # consumer's own wrapper, not logkit's); an unresolvable bare name stays a candidate.
+            # it resolves to a module outside the library (`from my_helpers import connect` is the
+            # consumer's own wrapper, not the library's); an unresolvable bare name stays a candidate.
             if "Public object was removed" in f.message:
                 d0 = _dotted(ref_node)
                 if d0 and "." not in d0 and own_module != f.module and (d0 in local_assigned or d0 in local_classes or d0 in local_defs):
@@ -610,7 +609,7 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                 # call with >=2 positional args is a candidate; parse `-f verbose` for the index later.
                 name, alias = _callee(node), ""
                 if name not in by_name and name not in by_name_rp:
-                    # aliased import: `from lib import start_span as _start_span` — the consumer's call sites use
+                    # aliased import: `from lib import connect as _connect` — the consumer's call sites use
                     # the alias, not the library's name
                     d = _dotted(node.func)
                     resolved = resolve(d, imports, exports) if d else ""
@@ -625,7 +624,7 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                             paired.add(node.func)     # its callee is not paired again as an attribute
                             break
                 if name in by_name_rp and len(node.args) >= 1:
-                    # a removed parameter passed positionally: `load_spec("x", "r1")` after its second parameter
+                    # a removed parameter passed positionally: `load("x", "r1")` after its second parameter
                     # was removed. The keyword path above cannot see it.
                     for f in by_name_rp[name]:
                         if obj_ok(node.func, f):

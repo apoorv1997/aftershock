@@ -5,7 +5,7 @@ For every commit that changed a library package's public API (griffe findings of
 handles), the consumer is the same repo at the parent commit and the ground truth is the commit's
 own diff: a candidate line the commit changed or deleted had to change (break); an untouched line
 did not. Outputs precision/recall per commit and pooled, plus the model's reach/break answers with
-their truth for recalibration. Takes repo paths only; the results file may contain private paths.
+their truth for recalibration. The results file names the repositories it was run on.
 
 Usage: history_bench.py <lib-repo> <package> [--search SRC] [--consumer-sub DIR] [--since DATE]
                         [--max-commits N] [--budget-usd X] [--out results.jsonl] [--append]"""
@@ -48,7 +48,7 @@ def span_touched(ranges, gone, sub, s):
 
 def binding_lines(root, s):
     """Lines of the import statements in the span's file that bind the referenced name: a removed object is
-    often repaired at its import (`from app.utils.middleware import X` -> `from logkit import X`)
+    often repaired at its import (`from pkg.old import X` -> `from pkg.new import X`)
     while the use line stays as it was."""
     import ast as _ast
     try:
@@ -84,6 +84,8 @@ def main():
     ap.add_argument("--griffe-timeout", type=float, default=300, help="skip a commit whose API diff takes longer (seconds)")
     ap.add_argument("--workers", type=int, default=4, help="parallel griffe runs while scanning commits for API changes")
     ap.add_argument("--append", action="store_true", help="add to --out instead of starting it afresh")
+    ap.add_argument("--ask-all", action="store_true",
+                    help="also ask the model about spans a rule settled; its answer is recorded, the rule still decides")
     a = ap.parse_args()
     pkg_dir = f"{a.search + '/' if a.search else ''}{a.package}"
     commits = git(a.lib, "log", "--first-parent", "--format=%H %ad %s", "--date=short", f"--since={a.since}", a.ref, "--", pkg_dir).splitlines()
@@ -136,17 +138,20 @@ def main():
             states = [evidence.render(s, a.package, old, sha) for s, _ in ask]
             b = budget.Budget(run_usd=a.budget_usd)
             verdicts = verify.cap_ambiguous([s for s, _ in ask], verify.verify(states, budget=b)) if states else []
+            shadow = verify.verify([evidence.render(s, a.package, old, sha) for s, _ in det], budget=b) if a.ask_all and det else []
             b.close(label=f"hist {a.package} {sha[:8]}")
+            answers = [{"model_reach": v.reach, "model_break": v.break_choice, "model_conf": v.break_confidence} for v in shadow]
+            answers = (answers or [{}] * len(det)) + [{}] * len(ask)
             rows = [(s, v, "rule") for s, v in det] + [(s, v, "model") for (s, _), v in zip(ask, verdicts)]
             tp = fp = 0
-            for s, v, how in rows:
+            for (s, v, how), extra in zip(rows, answers):
                 truth = span_or_binding_touched(ranges, gone, sub, s, root)
                 if v.status == "breaks_consumer":
                     tp += truth; fp += (not truth)
                 out.write(json.dumps({"repo": a.lib, "sha": sha, "date": date, "subject": subj[:80], "file": s.file, "line": s.line,
                                       "finding": s.finding.describe()[:120], "how": how, "status": v.status,
                                       "reach": v.reach, "break": v.break_choice, "conf": v.break_confidence,
-                                      "truth_touched": truth}) + "\n")
+                                      "truth_touched": truth, "ambiguous": s.ambiguous, **extra}) + "\n")
             # recall: references to removed names in the consumer that the commit touched but aftershock did not surface
             removed = [f for f in findings if "Public object was removed" in f.message]
             names = {f.object_name.split(".")[-1] for f in removed}

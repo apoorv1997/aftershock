@@ -28,11 +28,11 @@ class Finding:
     def module(self) -> str:
         """`src/click/parser.py` -> `click.parser`; `httpx/_client.py` -> `httpx._client`."""
         parts = self.path.replace("\\", "/").split("/")
-        if "src" in parts:                       # python/log-kit/src/logkit/tracing.py -> logkit.tracing
+        if "src" in parts:                       # libs/my-lib/src/mylib/core.py -> mylib.core
             parts = parts[len(parts) - parts[::-1].index("src"):]
         if parts:
-            parts[-1] = parts[-1].removesuffix(".py")   # before the identifier check: `job-runner/main.py` -> `main`
-        while parts and not parts[0].isidentifier():   # drop non-importable prefixes such as `log-kit`
+            parts[-1] = parts[-1].removesuffix(".py")   # before the identifier check: `my-service/main.py` -> `main`
+        while parts and not parts[0].isidentifier():   # drop non-importable prefixes such as `my-lib`
             parts = parts[1:]
         if parts and parts[-1] == "__init__":
             parts = parts[:-1]

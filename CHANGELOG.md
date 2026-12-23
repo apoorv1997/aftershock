@@ -16,6 +16,8 @@
 - Fewer look-alikes left for review: a builtin (`open`, `set`), a stdlib module (`import inspect`) or a function's local
   variable no longer matches a library's same-named module-level object. On Prefect's history, review spans fall from
   1407 to 343 with no true break lost.
+- The model's cutoffs are re-derived on public repositories only, and unchanged; `history_bench.py --ask-all` reproduces the
+  data.
 - README: a real break it catches (Prefect's CLI rewrite and the script it left broken for 145 days), with the command
   to reproduce it.
 

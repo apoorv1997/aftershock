@@ -122,7 +122,7 @@ def removed_param_breaks(code: str, finding: Finding, alias: str = "", lib_root:
                          old_ref: str | None = None) -> bool | None:
     """`f(param): Parameter was removed`, on a call whose callee resolved to the library object. Breaks if
     the call passes the parameter by keyword or positionally — its index in the OLD signature within the
-    positional arguments (`load_spec("x", "r1")` after its second parameter was removed: keyword-only matching
+    positional arguments (`load("x", "r1")` after its second parameter was removed: keyword-only matching
     never sees it). Passing neither: compatible. *args/**kwargs or
     an unknown old signature: None, the model judges."""
     node = parse_stmt(code)
