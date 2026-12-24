@@ -110,7 +110,9 @@ def added_required_breaks(code: str, finding: Finding, receiver: str = "", alias
                     return None                       # *args / **kwargs: cannot count
                 req = required_params(lib_root, new_ref, finding.path, finding.object_name) if lib_root and new_ref else None
                 if req is None:
-                    return not (n.args or finding.parameter in kws)
+                    if not (n.args or finding.parameter in kws):
+                        return True
+                    return None if lib_root else False   # the signature could not be read: unknown, not safe
                 supplied = len(n.args) + sum(1 for k in kws if k in req)
                 # a keyword that is not a required name still consumes nothing required; positional
                 # args fill required slots left to right
@@ -141,9 +143,14 @@ def removed_param_breaks(code: str, finding: Finding, alias: str = "", lib_root:
             return True
         if None in kws or any(isinstance(x, ast.Starred) for x in n.args):
             return None
-        old = positional_params(lib_root, old_ref, finding.path, finding.object_name) if lib_root and old_ref else None
-        if old is None:
+        fn = _def_at(lib_root, old_ref, finding.path, finding.object_name) if lib_root and old_ref else None
+        if fn is None:
             return None
+        old = [a.arg for a in fn.args.posonlyargs + fn.args.args if a.arg != "self"]
+        if fn.args.vararg and finding.parameter == fn.args.vararg.arg:
+            return None if len(n.args) > len(old) else False         # some arguments landed in the removed *args
+        if fn.args.kwarg and finding.parameter == fn.args.kwarg.arg:
+            return None if kws - set(old) - {a.arg for a in fn.args.kwonlyargs} else False
         return finding.parameter in old and old.index(finding.parameter) < len(n.args)
     return None
 
@@ -168,7 +175,7 @@ def kind_changed_breaks(code: str, finding: Finding, alias: str = "") -> bool | 
                 continue
             by_keyword = finding.parameter in {k.arg for k in n.keywords}
             if to_positional_only:
-                return by_keyword
+                return None if not by_keyword and any(k.arg is None for k in n.keywords) else by_keyword
             if to_keyword_only:
                 return not by_keyword and bool(n.args)   # passed positionally (approximation: any positional)
             return None
@@ -191,6 +198,10 @@ def breaks(call_code: str, finding: Finding, lib_root: str, old_ref: str, new_re
                 break
     if call is None:
         return None
+    if not call.args:
+        return False                                  # nothing is passed by position
+    if any(isinstance(x, ast.Starred) for x in call.args):
+        return None                                   # `f(*args)`: cannot count
     old = positional_params(lib_root, old_ref, finding.path, finding.object_name)
     new = positional_params(lib_root, new_ref, finding.path, finding.object_name)
     if old is None or new is None:

@@ -1328,3 +1328,91 @@ def test_pr_check_reads_the_new_head_of_a_force_pushed_pr(tmp_path, monkeypatch,
     _git(api, "push", "-q", "-f", "origin", "pr:refs/pull/1/head")
     out, _ = _pr_check(estate, monkeypatch, capsys)
     assert "[verdict] break breaks=1" in out
+
+
+def _lib_with_two_versions(tmp_path, old, new):
+    import subprocess
+    lib = tmp_path / "lib"; (lib / "pkg").mkdir(parents=True)
+    git = ["git", "-C", str(lib), "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run(["git", "init", "-q", str(lib)], check=True)
+    for tag, src in (("old", old), ("new", new)):
+        (lib / "pkg/m.py").write_text(src)
+        subprocess.run([*git, "add", "-A"], check=True); subprocess.run([*git, "commit", "-q", "-m", tag], check=True)
+        subprocess.run([*git, "tag", tag], check=True)
+    return str(lib)
+
+
+def test_low_reach_on_a_changed_signature_goes_to_review():
+    """click 4ece17a1: `self.type.get_metavar(self)` broke when `ctx` became required; the model gave it reach 0.39."""
+    from aftershock import verify
+    low = verify.Verdict(0.1, "compatible", 0.9, {}, 700)
+    def status(message, ambiguous):
+        f = contracts.Finding("pkg/m.py", 1, "T.m(ctx)", message)
+        return verify.cap_ambiguous([_span(f, "x.m(1)", receiver="x", ambiguous=ambiguous)], [low])[0].status
+    for m in ("Parameter was added as required", "Positional parameter was moved", "Parameter kind was changed: a -> b"):
+        assert status(m, True) == status(m, False) == "needs_review"
+    assert status("Parameter was removed", True) == status("Public object was removed", False) == "not_reached"
+
+
+def test_unknown_receiver_is_settled_only_when_the_call_works_either_way(tmp_path):
+    from aftershock import rules
+    lib = _lib_with_two_versions(tmp_path, "class T:\n    def m(self, a): ...\n", "class T:\n    def m(self, a, ctx): ...\n")
+    f = contracts.Finding("pkg/m.py", 2, "T.m(ctx)", "Parameter was added as required")
+    def decide(call, receiver="x"):
+        import dataclasses
+        s = dataclasses.replace(_span(f, call, receiver=receiver, ambiguous=True), call=call)
+        return rules.decide(s, lib, "old", "new")
+    assert decide("x.m(1, 2)") is rules.RULE_COMPAT       # enough arguments even if x is a T
+    assert decide("x.m(1)") is None                       # breaks if x is a T: not ours to say
+    assert decide("x.m(*args)") is None
+    assert decide("dict.m(self, 1)", "dict") is None      # self passed by hand
+    assert decide("T.m(x, 1)", "T") is None
+
+
+def test_references_a_signature_change_cannot_break(tmp_path):
+    from aftershock import rules
+    lib = _lib_with_two_versions(tmp_path, "class C:\n    def __init__(self, a=0, b=0): ...\n",
+                                 "class C:\n    def __init__(self, b=0, a=0): ...\n")
+    c = tmp_path / "app"; c.mkdir()
+    (c / "u.py").write_text(textwrap.dedent("""
+        from pkg import m as lib; from pkg.m import C
+        def f(x: C) -> C:
+            y: list[C] = []
+            return isinstance(x, C)
+        lib.C(a=1), C(a=1)
+        C(1)
+        C(*args)
+        register(C)
+    """))
+    f = contracts.Finding("pkg/m.py", 2, "C.__init__(a)", "Positional parameter was moved")
+    got = {s.line: rules.decide(s, lib, "old", "new") for s in reach.candidates(c, [f])}
+    assert got[3] is got[4] is got[5] is rules.RULE_COMPAT
+    assert 6 not in got                                   # keywords only: not even a candidate
+    assert got[7] is rules.RULE_BREAK
+    assert got[8] is None and got[9] is None              # unknown arguments, and a class handed to other code
+    self_kind = contracts.Finding("pkg/m.py", 2, "C.pop(self)", "Parameter kind was changed: positional or keyword -> positional-only")
+    assert rules.decide(_span(self_kind, "x.pop(k)", receiver="x"), lib, "old", "new") is rules.RULE_COMPAT
+
+
+def test_annotation_that_calls_is_not_names_only(tmp_path):
+    (tmp_path / "u.py").write_text("from pkg.m import dep\ndef f(x: Annotated[int, Wrap(dep)], y=dep): ...\n")
+    f = contracts.Finding("pkg/m.py", 1, "dep(a)", "Parameter was added as required")
+    spans = reach.candidates(tmp_path, [f])
+    assert spans and not any(s.names_only for s in spans)
+
+
+def test_an_annotation_naming_a_removed_object_is_not_safe():
+    import dataclasses
+    from aftershock import rules
+    f = contracts.Finding("pkg/m.py", 1, "T.Kind", "Public object was removed")
+    s = dataclasses.replace(_span(f, "def f(k: t.Kind): ...", receiver="t", ambiguous=True), names_only=True)
+    assert rules.decide(s, "/nonexistent", "a", "b") is None
+
+
+def test_removed_varargs_are_safe_only_when_nothing_landed_in_them(tmp_path):
+    from aftershock import positional
+    lib = _lib_with_two_versions(tmp_path, "def f(a, *args, **kw): ...\n", "def f(a): ...\n")
+    def rule(call, name):
+        return positional.removed_param_breaks(call, contracts.Finding("pkg/m.py", 1, f"f({name})", "Parameter was removed"), "", lib, "old")
+    assert rule("f(1)", "args") is False and rule("f(1, 2)", "args") is None
+    assert rule("f(a=1)", "kw") is False and rule("f(1, x=2)", "kw") is None

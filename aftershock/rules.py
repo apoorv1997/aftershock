@@ -4,6 +4,7 @@ Shared by the CLI and the benchmarks so they can never drift apart."""
 from __future__ import annotations
 
 import functools
+import re
 
 from . import contracts, positional
 from .reach import Span
@@ -91,21 +92,40 @@ def inherited(f, lib_root: str, new_ref: str, depth: int = 3) -> bool:
     return find(f.module, cls_name, depth)
 
 
+def signature_breaks(s: Span, lib_root: str, old_ref: str, new_ref: str) -> bool | str | None:
+    """Does a changed signature break this reference, taking it for the library's object? None when unknown."""
+    f, m, code = s.finding, s.finding.message, s.call or s.code
+    parts = f.object_name.split(".")
+    if s.names_only:
+        return False
+    if f.parameter in ("self", "cls") and len(parts) > 1 and ("kind was changed" in m or "added as required" in m):
+        by_class = any(r.split(".")[-1] == parts[-2] for r in s.receiver.split(","))
+        if not by_class:
+            return False                              # `x.m()` passes self by itself; only `Class.m(x)` can tell
+    if "Positional parameter was moved" in m:
+        return positional.breaks(code, f, lib_root, old_ref, new_ref, s.alias)
+    if "Parameter was added as required" in m:
+        return positional.added_required_breaks(code, f, s.receiver, s.alias, lib_root, new_ref)
+    if "Parameter kind was changed" in m:
+        return positional.kind_changed_breaks(code, f, s.alias)
+    if "Parameter was removed" in m:
+        return positional.removed_param_breaks(code, f, s.alias, lib_root, old_ref)
+    return None
+
+
 def decide(s: Span, lib_root: str, old_ref: str, new_ref: str) -> Verdict | None:
     """A Verdict when a rule settles the span, None when the model must judge."""
     m, b = s.finding.message, None
     if "Public object was removed" in m and "." in s.finding.object_name and inherited(s.finding, lib_root, new_ref):
         return SKIPPED     # still provided by the class or a base at the new ref: a person decides
     if "." in s.finding.object_name and s.ambiguous and s.receiver != "self":
-        return None        # a member reached through an unknown receiver that the consumer also defines: the receiver's type decides
-    if "Positional parameter was moved" in m:
-        b = positional.breaks(s.code, s.finding, lib_root, old_ref, new_ref, s.alias)
-    elif "Parameter was added as required" in m:
-        b = positional.added_required_breaks(s.code, s.finding, s.receiver, s.alias, lib_root, new_ref)
-    elif "Parameter kind was changed" in m:
-        b = positional.kind_changed_breaks(s.code, s.finding, s.alias)
-    elif "Parameter was removed" in m and s.resolved:
-        b = positional.removed_param_breaks(s.code, s.finding, s.alias, lib_root, old_ref)
+        # the receiver's type decides, unless the call works even on the library's own object. `Class.m(x, a)` passes
+        # self by hand, which the rules do not count
+        unbound = s.receiver.split(".")[-1][:1].isupper() or bool(re.search(r"\((self|cls)\b", s.call))
+        safe = "Public object was removed" not in m and not unbound and signature_breaks(s, lib_root, old_ref, new_ref) is False
+        return RULE_COMPAT if safe else None
+    if "Public object was removed" not in m and ("Parameter was removed" not in m or s.resolved):
+        b = signature_breaks(s, lib_root, old_ref, new_ref)
     elif "Public object was removed" in m and "." in s.finding.object_name and s.receiver == "self":
         b = True          # `self.<removed member>` inside the class that lost it
     elif s.finding.object_name == "<module>" and "Public object was removed" in m:

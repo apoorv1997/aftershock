@@ -16,6 +16,12 @@
 - Fewer look-alikes left for review: a builtin (`open`, `set`), a stdlib module (`import inspect`) or a function's local
   variable no longer matches a library's same-named module-level object. On Prefect's history, review spans fall from
   1407 to 343 with no true break lost.
+- A call the rules cannot decide after a signature change (a parameter became required, moved or changed kind) now goes to
+  review when the model doubts it; it used to be dropped as a look-alike. click's `self.type.get_metavar(self)`, broken by
+  a newly required `ctx`, was one.
+- Rules settle more references that cannot break: type annotations and `isinstance` checks, a `self` that became
+  positional-only, and a call on an unknown receiver that would work even on the library's own object.
+- `f(*args)` is no longer counted as one positional argument, and an unreadable signature no longer reads as safe.
 - The model's cutoffs are re-derived on public repositories only, and unchanged; `history_bench.py --ask-all` reproduces the
   data.
 - README: a real break it catches (Prefect's CLI rewrite and the script it left broken for 145 days), with the command

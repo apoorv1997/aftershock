@@ -52,11 +52,12 @@ class Verdict:
     break_probabilities: dict
     input_tokens: int
     ambiguous: bool = False   # see reach.Span.ambiguous: a "breaks" answer is capped to needs_review
+    signature: bool = False   # a changed signature: the reach question does not fit, so a low reach is not a "no"
 
     @property
     def status(self) -> str:
         if self.reach < REACH_NO:
-            return "not_reached"
+            return "needs_review" if self.signature else "not_reached"
         if self.reach < REACH_YES:
             return "needs_review"
         if self.break_confidence < BREAK_AUTO:
@@ -68,9 +69,13 @@ class Verdict:
 
 def cap_ambiguous(spans, verdicts):
     """Model verdicts on ambiguous spans (unknown receiver, same-named member defined by the consumer) never
-    verify a break on their own: the deciding fact — the receiver's type — is not in the evidence."""
+    verify a break on their own: the deciding fact — the receiver's type — is not in the evidence.
+    Nor do they dismiss a changed signature: the reach question asks about passing the parameter, and a call that
+    breaks because a parameter became required, moved or changed kind may never mention it."""
     import dataclasses
-    return [dataclasses.replace(v, ambiguous=True) if s.ambiguous else v for s, v in zip(spans, verdicts)]
+    changed = ("Parameter was added as required", "Positional parameter was moved", "Parameter kind was changed")
+    return [dataclasses.replace(v, ambiguous=s.ambiguous, signature=any(k in s.finding.message for k in changed))
+            for s, v in zip(spans, verdicts)]
 
 
 SKIPPED = Verdict(0.5, "unclear", 0.0, {}, 0)   # budget cap hit: lands in needs_review, never in a verdict

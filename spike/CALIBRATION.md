@@ -55,8 +55,7 @@ removed object or parameter, reach fell below 0.4 for 4 (0.7%) and below 0.5 for
 **Break confidence.** At reach >= 0.7: 28 / 29 at 0.8, against 30 / 33 at 0.6.
 
 **Limits.** Most of the 29 come from three fastapi commits. The reach question does not fit signature changes: for "added as
-required", 19 of 23 proven breaks scored below 0.4. Rules decide those when they can; one they cannot decide may be dropped
-instead of sent to review.
+required", 19 of 23 proven breaks scored below 0.4. The section "Signature changes" at the end covers what follows from it.
 
 Reproduce, one repository at a time (about $0.12 in all; raise `--budget-usd` for large commits, or answers past the cap
 are skipped and stored as reach 0.5, confidence 0):
@@ -169,3 +168,24 @@ verified true, 131 spans -> 131; flask 74/74, 502 -> 502; werkzeug 435/435, 1901
 Recall is unchanged except Prefect, 184 -> 179 truth lines: all 50 lost spans sit on lines e977a2ca64 rewrote while moving
 from typer to cyclopts, and every one is a look-alike (`with open(file_path)`, `set(recipe_inputs)`,
 `inspect.getmembers`, a local `run` / `container` / `status` / `watch`). No true break was lost.
+
+## 2026-12-24 signature changes
+
+The reach question asks whether the code passes the changed parameter. A call that breaks because a parameter became
+required, moved or changed kind may never mention it, so the model scored real breaks as look-alikes and they were dropped:
+click 4ece17a1 made `ctx` required, and `self.type.get_metavar(self)` got reach 0.39.
+
+A low reach on such a change now means review. To keep the review list short, rules first settle what cannot break:
+
+| reference | rule |
+|---|---|
+| a type annotation, or the class in `isinstance(x, C)` | names the object, never calls it (a removed object still breaks) |
+| `self` or `cls` changed kind or became required, called on an instance | the instance passes it |
+| a moved parameter, and the call passes nothing by position | not a candidate |
+| a receiver of unknown type | safe when the call would work even on the library's own object |
+| `f(*args)`, a removed `*args` or `**kwargs` that took arguments, a signature that cannot be read | unknown, never safe |
+
+Same commits as the cutoffs above, old rules -> new, with the stored model answers: verified breaks 795 -> 795, the same
+lines; review 1166 -> 1125; calls dropped as look-alikes 1125 -> 582. Of the calls that used to be dropped, 41 now go to
+review. The 40 spans newly settled as safe on a line the commit edited were read one by one: none is a break. 6 spans
+that only the new rules send to the model have no stored answer and are not counted.

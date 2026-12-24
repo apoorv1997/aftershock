@@ -27,6 +27,8 @@ class Span:
     alias: str = ""      # the callee's local name when it differs from the finding's (`_lib_connect`)
     ambiguous: bool = False   # member reached through an unknown receiver AND the consumer defines a same-named member itself
     resolved: bool = False    # the callee / reference resolves to the library through imports (rules may decide; else the model)
+    call: str = ""            # the call expression alone, when the reference is a call
+    names_only: bool = False  # a type annotation or isinstance check: names the object, never calls it
 
 
 _BUILTINS = frozenset(dir(builtins))
@@ -532,6 +534,19 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                     return False
             return True
 
+        def names_only(node) -> bool:
+            """Is this reference only a type annotation, or the class in `isinstance(x, C)`?"""
+            if not isinstance(node, (ast.Name, ast.Attribute)):
+                return False
+            child, p = node, parents.get(node)
+            while p is not None and not isinstance(p, ast.stmt):
+                if isinstance(p, ast.Call):           # `Annotated[T, Depends(f)]`: f is called later
+                    return _callee(p) in ("isinstance", "issubclass") and child in p.args[1:]
+                if isinstance(p, ast.arg):
+                    return child is p.annotation
+                child, p = p, parents.get(p)
+            return child is getattr(p, "annotation", None) or child is getattr(p, "returns", None)
+
         def add(node, finding, alias=""):
             end = getattr(node, "end_lineno", node.lineno)
             key = (rel, node.lineno, finding.symbol)
@@ -567,9 +582,11 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                 res = bool(recv) and recv != "self" and resolve(recv, imports, exports) == f"{finding.module}.{cls_}"
             spans.append(Span(rel, node.lineno, "\n".join(lines[node.lineno - 1:end]),
                               "\n".join(lines[max(0, node.lineno - 1 - context_lines):end]), finding,
-                              recv, alias, amb, res))
+                              recv, alias, amb, res,
+                              ast.unparse(node) if isinstance(node, ast.Call) else "", names_only(node)))
 
         paired = set()                      # callees of calls already paired with a finding
+        unmoved = set()                     # callees of calls that pass nothing by position: a move cannot reach them
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module is not None:
                 # `from pkg.mod import Obj` where Obj was removed from pkg.mod: this line raises first, before any
@@ -619,7 +636,9 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                     # several classes can change the same member: pair the call with the first one it can reach
                     first = pick_by_receiver(by_name[name], receiver_of(node))
                     for f in [first] + [x for x in by_name[name] if x is not first]:
-                        if ("Positional parameter was moved" not in f.message or len(node.args) >= 1) and obj_ok(node.func, f):
+                        if "Positional parameter was moved" in f.message and not node.args:
+                            unmoved.add(node.func)
+                        elif obj_ok(node.func, f):
                             add(node, f, alias)
                             paired.add(node.func)     # its callee is not paired again as an attribute
                             break
@@ -634,12 +653,16 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                 # `self.name = ...` writes the attribute (huggingface_hub ffc07b64: a class's own __init__ was matched as
                 # uses of its removed fields); `self.n += 1` reads it first and stays a use
                 for f in by_name[node.attr]:        # the first same-named finding this reference can reach
+                    if node in unmoved and "Positional parameter was moved" in f.message:
+                        continue
                     is_member = "." in f.object_name and "Public object was removed" in f.message
                     if (member_ok(node, f) if is_member else obj_ok(node, f)):
                         add(node, f)
                         break
             elif isinstance(node, ast.Name) and node.id in by_name and isinstance(node.ctx, ast.Load) and obj_ok(node, by_name[node.id][0]):
                 par = parents.get(node)
+                if node in unmoved and "Positional parameter was moved" in by_name[node.id][0].message:
+                    continue
                 if isinstance(par, ast.Call) and _callee(par) in ("Depends", "Security") and node in par.args:
                     continue                          # FastAPI injects its own arguments: `Depends(get_service)` is not a call by the consumer
                 add(node, by_name[node.id][0])       # a Store is the object's own (re)definition, not a use
