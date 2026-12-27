@@ -114,7 +114,7 @@ def main():
             gone = [f for f in fs if still_gone(f, a.repo, a.head)]
             if not gone:
                 continue
-            spans = [s for s in reach.candidates(root, gone, exports=exports, modules=modules) if not reach.is_test_path(s.file)]
+            spans = [s for s in reach.candidates(root, gone, exports=exports, modules=modules, owner=reach.library_owner(a.repo, a.head, a.search)) if not reach.is_test_path(s.file)]
             det, ask = [], []
             for s in spans:
                 if "Public object was removed" not in s.finding.message:

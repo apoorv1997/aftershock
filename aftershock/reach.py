@@ -8,9 +8,14 @@ from __future__ import annotations
 
 import ast
 import builtins
+import functools
 import pathlib
+import subprocess
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 
+from . import guards
 from .contracts import Finding
 
 SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", "build", "dist"}
@@ -29,6 +34,9 @@ class Span:
     resolved: bool = False    # the callee / reference resolves to the library through imports (rules may decide; else the model)
     call: str = ""            # the call expression alone, when the reference is a call
     names_only: bool = False  # a type annotation or isinstance check: names the object, never calls it
+    known: bool = True        # a member: is the object before the dot known to be the finding's class (or one that inherits it)?
+    path: str = ""            # the name as the consumer reaches it: `click.MultiCommand`, defined in click.core
+    guard: str = ""           # the consumer handles both versions here: "caught" or "checked" (see guards.guard)
 
 
 _BUILTINS = frozenset(dir(builtins))
@@ -211,6 +219,46 @@ def object_matches(node: ast.AST, finding: Finding, imports: dict[str, str], exp
     return resolved == d and d.split(".")[-1] == target.split(".")[-1] and d not in imports
 
 
+@functools.lru_cache(maxsize=4096)
+def _library_module(lib_root: str, ref: str, path: str) -> ast.Module | None:
+    r = subprocess.run(["git", "-C", lib_root, "show", f"{ref}:{path}"], capture_output=True, text=True)
+    try:
+        return ast.parse(r.stdout) if r.returncode == 0 else None
+    except (SyntaxError, ValueError):
+        return None
+
+
+def library_owner(lib_root: str, ref: str, search: str | None = None) -> Callable[[str, str], str | None]:
+    """A lookup `owner(class, member)`: the library class that defines `member` for `class`, itself or a base
+    (`click.core.Option`, `make_metavar` -> `click.core.Parameter`). None when it cannot be found."""
+    base = f"{search}/" if search else ""
+
+    def owner(qualified: str, member: str, depth: int = 8) -> str | None:
+        module, _, name = qualified.rpartition(".")
+        if not module or not depth:
+            return None
+        for rel in (f"{module.replace('.', '/')}.py", f"{module.replace('.', '/')}/__init__.py"):
+            tree = _library_module(lib_root, ref, base + rel)
+            if tree is None:
+                continue
+            imports = _import_map(tree, rel)
+            cls = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name), None)
+            if cls is None:
+                return owner(imports[name], member, depth - 1) if name in imports else None
+            if member in class_members(cls):
+                return qualified
+            for b in cls.bases:
+                d = _dotted(b.value if isinstance(b, ast.Subscript) else b)
+                if d:
+                    q = resolve(d, imports, {})
+                    found = owner(q if d.split(".")[0] in imports else f"{module}.{d}", member, depth - 1)
+                    if found:
+                        return found
+            return None
+        return None
+    return owner
+
+
 def default_changes(consumer_root: str | pathlib.Path, findings: list[Finding]) -> dict[Finding, int]:
     """For each `Parameter default was changed` finding: how many calls of that object omit the parameter."""
     root = pathlib.Path(consumer_root)
@@ -234,9 +282,10 @@ def default_changes(consumer_root: str | pathlib.Path, findings: list[Finding]) 
 
 def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], context_lines: int = 3,
                exports: dict[str, str] | None = None, skip_vendored: bool = False,
-               modules: set[str] | frozenset = frozenset()) -> list[Span]:
+               modules: set[str] | frozenset = frozenset(), owner: Callable[[str, str], str | None] | None = None) -> list[Span]:
     """`exports` is the library's top-level re-export map (contracts.package_exports); with it a removed
-    `click.parser.Option` no longer collects every `click.Option` (which is `click.core.Option`)."""
+    `click.parser.Option` no longer collects every `click.Option` (which is `click.core.Option`). `owner` (library_owner)
+    finds members a consumer's class inherits through several library classes."""
     root = pathlib.Path(consumer_root)
     exports = exports or {}
     # keyword findings (removed/renamed parameter): match `name=` at any call site. Several objects
@@ -329,13 +378,18 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
     # (the consumer's own `Doc.description` looks like a removed `Column.description`) — the model still
     # judges, but a "breaks" verdict is capped to needs_review
     own_members: set[str] = set()
+    tree_classes: dict[str, tuple[ast.ClassDef, str, dict[str, str]]] = {}      # qualified name -> class, module, imports
     def_mentions: dict[str, set[str]] = {}      # every def of a name anywhere in the tree -> names its bodies mention
     for path in _py_files(root):
         try:
             t = ast.parse(path.read_text(errors="replace"))
         except (SyntaxError, ValueError):
             continue
+        rel = str(path.relative_to(root))
+        mod, imps = module_of(rel), _import_map(t, rel)
         for c in ast.walk(t):
+            if isinstance(c, ast.ClassDef):
+                tree_classes[f"{mod}.{c.name}"] = (c, mod, imps)
             if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 def_mentions.setdefault(c.name, set()).update(
                     n.id if isinstance(n, ast.Name) else n.attr for n in ast.walk(c) if isinstance(n, (ast.Name, ast.Attribute)))
@@ -352,6 +406,49 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                     elif isinstance(b, ast.Assign):
                         for t_ in b.targets:
                             own_members |= target_names(t_)
+
+    def in_library(name: str) -> bool:
+        return name == package or name.startswith(package + ".")
+
+    def bases_of(q: str) -> list[str | None]:
+        """Qualified bases of a class in this tree; None for one that cannot be traced."""
+        cls, mod, imps = tree_classes[q]
+        out = []
+        for b in cls.bases:
+            d = _dotted(b.value if isinstance(b, ast.Subscript) else b)
+            head = (d or "").split(".")[0]
+            if d and head in imps:
+                out.append(resolve(d, imps, exports))
+            elif d and f"{mod}.{d}" in tree_classes:
+                out.append(f"{mod}.{d}")
+            else:
+                out.append(d if d in _BUILTINS else None)
+        return out
+
+    def outside_library(q: str | None, seen: frozenset = frozenset()) -> bool:
+        """Is it certain that no ancestor of this class comes from the library? True for a fork's own classes."""
+        if q is None or in_library(q) or q in seen:
+            return False
+        if q in tree_classes:
+            return all(outside_library(b, seen | {q}) for b in bases_of(q))
+        return q in _BUILTINS or q.split(".")[0] in sys.stdlib_module_names
+
+    def definer(q: str | None, member: str, seen: frozenset = frozenset()) -> str | None:
+        """The class that provides `member` for this class; "" when none does, None when that cannot be told."""
+        if q is None or q in seen:
+            return None
+        if q in tree_classes:
+            if member in class_members(tree_classes[q][0]):
+                return q
+            for b in bases_of(q):
+                found = definer(b, member, seen | {q})
+                if found != "":
+                    return found
+            return ""
+        if in_library(q):
+            return owner(q, member) if owner else None
+        return "" if outside_library(q) else None
+
     for path in _py_files(root):
         rel = str(path.relative_to(root))
         # a vendored copy of the library itself (`.../httpx/_api.py`) is not a consumer
@@ -457,6 +554,12 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
             return True
 
         parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        assigned = guards.assignments(tree)
+        bound_by: dict[str, list[ast.AST]] = {}      # local name -> the import statements that bind it
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                for a in n.names:
+                    bound_by.setdefault(a.asname or a.name.split(".")[0], []).append(n)
 
         bound_cache: dict = {}
 
@@ -506,6 +609,12 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                 return True                                 # the finding's own class
             if member in class_members(cls):
                 return False      # defines the member itself: a subclass's override, or pydantic/v1's own copy of the class
+            found = definer(f"{own_module}.{cls.name}", member)
+            if found:
+                mod_, _, name_ = found.rpartition(".")
+                return name_ == cls_name and same_module(mod_, f.module)
+            if found == "" and not in_library(own_module):
+                return False      # the consumer's own class, nothing to do with the library's
             # a subclass, or a same-named class elsewhere that leaves the member to a subclass (werkzeug's sansio Request)
             return cls.name == cls_name or any((_dotted(b) or "").split(".")[-1] == cls_name for b in cls.bases)
 
@@ -554,6 +663,13 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                 return
             seen.add(key)
             recv = receiver_of(node)
+            handled = guards.guard(node, parents, package, finding.object_name.split(".")[-1], imports, assigned,
+                                   finding.object_name == "<module>")
+            if not handled and not isinstance(node, (ast.Import, ast.ImportFrom)):
+                # `try: from lib import new as f` / `except ImportError: from lib import old as f`, then `f()` anywhere
+                name_ = (_dotted(node.func if isinstance(node, ast.Call) else node) or "").split(".")[0]
+                if any(guards.guard(n, parents, package, "", imports, assigned, True) for n in bound_by.get(name_, [])):
+                    handled = "checked"
             amb = False
             if "." in finding.object_name and recv and recv != "self" and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 r = resolve(recv, imports, exports)
@@ -565,8 +681,17 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                            and finding.object_name.split(".")[-1] in own_members)
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 spans.append(Span(rel, node.lineno, "\n".join(lines[node.lineno - 1:end]),
-                                  "\n".join(lines[max(0, node.lineno - 1 - context_lines):end]), finding, "", alias, False, True))
+                                  "\n".join(lines[max(0, node.lineno - 1 - context_lines):end]), finding, "", alias, False, True, path=finding.qualified, guard=handled))
                 return
+            known = True
+            if "." in finding.object_name and not finding.object_name.endswith(".__init__") and recv and recv != "self" \
+                    and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # `df.join(x)` and `", ".join(x)` look the same: only a traced type says which one this is
+                want = f"{finding.module}.{finding.object_name.split('.')[-2]}"
+                kinds = {resolve(recv, imports, exports), lib_typed.get(recv, "")}
+                known = want in kinds or any(owner and in_library(k) and owner(k, finding.object_name.split(".")[-1]) == want
+                                             for k in kinds if k)
+                amb = amb and not known      # a subclass that inherits the member is not ambiguous
             target = node.func if isinstance(node, ast.Call) else node
             dt = _dotted(target) or ""
             rt = resolve(dt, imports, exports) if dt else ""
@@ -583,7 +708,8 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
             spans.append(Span(rel, node.lineno, "\n".join(lines[node.lineno - 1:end]),
                               "\n".join(lines[max(0, node.lineno - 1 - context_lines):end]), finding,
                               recv, alias, amb, res,
-                              ast.unparse(node) if isinstance(node, ast.Call) else "", names_only(node)))
+                              ast.unparse(node) if isinstance(node, ast.Call) else "", names_only(node), known,
+                              resolve(dt, imports, {}) if dt else "", handled))
 
         paired = set()                      # callees of calls already paired with a finding
         unmoved = set()                     # callees of calls that pass nothing by position: a move cannot reach them
@@ -671,7 +797,8 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                 # a method override on a class (bases known); a module-level def with the same name is the
                 # consumer's own function (its own wrapper of the same name), not a use of the library's
                 fsig = [f for f in by_name[node.name] if "." in f.object_name and "Public object was removed" not in f.message]
-                if fsig:
+                cls_ = parents[node]
+                if fsig and not (isinstance(cls_, ast.ClassDef) and outside_library(f"{own_module}.{cls_.name}")):
                     # an override matters for a SIGNATURE change; a def named like a removed member is that class's own
                     # method, not a use of the removed one (werkzeug mixins `def popitem`)
                     add(node, pick_by_receiver(fsig, receiver_of(node)))

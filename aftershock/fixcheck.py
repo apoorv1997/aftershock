@@ -187,7 +187,7 @@ def resolves(new_src: str, rel: str, ranges, lib_root: str, package: str, new_re
 
 
 def clears(old_src: str, new_src: str, rel: str, ranges, findings, target, lib_root: str, old_ref: str, new_ref: str,
-           exports, modules) -> Rung:
+           exports, modules, owner=None) -> Rung:
     """No rule-verified break of the fixed change is left anywhere in the file — a fix that edits a use but keeps the
     import of a removed object still fails at that import — and no new break appears. Rules only (no model): what they
     leave undecided is counted, not judged."""
@@ -197,7 +197,7 @@ def clears(old_src: str, new_src: str, rel: str, ranges, findings, target, lib_r
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(src)
             out, undecided = [], 0
-            for s in reach.candidates(d, findings, exports=exports, modules=modules):
+            for s in reach.candidates(d, findings, exports=exports, modules=modules, owner=owner):
                 v = rules.decide(s, lib_root, old_ref, new_ref)
                 if v is None:
                     undecided += 1
@@ -294,7 +294,8 @@ def check(old_src: str, rel: str, edits: list[Edit], target, findings, lib_root:
         return fc
     exports = contracts.package_exports(lib_root, package, old_ref, search)
     modules = contracts.library_modules(lib_root, package, old_ref, search)
-    fc.rungs.append(clears(old_src, new_src, rel, ranges, findings, target, lib_root, old_ref, new_ref, exports, modules))
+    fc.rungs.append(clears(old_src, new_src, rel, ranges, findings, target, lib_root, old_ref, new_ref, exports, modules,
+                           reach.library_owner(lib_root, old_ref, search)))
     if fc.rungs[-1].status == "fail":
         return fc
     fc.rungs.append(runs(new_src, rel, consumer_root, lib_root, package, new_ref, search, python) if run

@@ -129,7 +129,8 @@ def main():
             root = pathlib.Path(tmp) / sub if sub else pathlib.Path(tmp)
             exports = contracts.package_exports(a.lib, a.package, old, a.search)
             modules = contracts.library_modules(a.lib, a.package, old, a.search)
-            spans = [s for s in reach.candidates(root, findings, exports=exports, modules=modules) if not reach.is_test_path(s.file)]
+            spans = [s for s in reach.candidates(root, findings, exports=exports, modules=modules,
+                                                 owner=reach.library_owner(a.lib, old, a.search)) if not reach.is_test_path(s.file)]
             ranges, gone = changed_ranges(a.lib, old, sha, sub)
             det, ask = [], []
             for s in spans:

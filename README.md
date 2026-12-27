@@ -114,20 +114,44 @@ the author intended. (Python API today; not yet a CLI command.)
 
 ## Evidence (public repositories, reproducible)
 
-Measured 2026-10 on full clones; method and every number in [`spike/CALIBRATION.md`](spike/CALIBRATION.md).
+Rules only, no API key; method and every number in [`spike/CALIBRATION.md`](spike/CALIBRATION.md).
 
-**Precision on each library's own history** — for every commit that changed a public API, does aftershock flag exactly the
-lines that commit had to change?
+**On other people's projects.** Nine library releases, each run against the last version its users had published before it
+came out. Every name and argument behind a ❌ was tried on an install of the new version.
 
-| library | verified true / verified | recall |
-|---|---|---|
-| click | 109 / 109 | 88% |
-| pydantic | 10 / 10 | 88% |
-| pandas | 11 / 11 | 100% |
-| huggingface_hub | 41 / 41 | 89% |
-| Prefect | 181 / 182 — the one is a real escape: a script imported a module a refactor removed, fixed 145 days later | — |
-| werkzeug | 364 / 373 | 87% |
-| flask | 124 / 128 | 81% |
+| release | projects | marked ❌ | really broken | left for a person |
+|---|---|---|---|---|
+| Werkzeug 3.0.0 | 29 | 19 | 19 | 507 |
+| click 8.2.0 | 30 | 3 | 3 | 14 |
+| huggingface_hub 1.0.0 | 28 | 39 | 39 | 241 |
+| Flask 2.3.0 | 34 | 4 | 4 | 23 |
+| pydantic 2.0 | 27 | 17 | 17 | 1,267 |
+| pandas 2.0.0 | 25 | 2 | 2 | 6,731 |
+| Jinja 3.1.0, packaging 22.0, urllib3 2.0.0 | 90 | 39 | 37 | 500 |
+
+The first six releases are where the rules were fixed, so they show the known mistakes are gone, not how often a new one
+will appear. The last row is the fair test: three releases no rule had seen, scored once. Its two false alarms are now a rule
+too. What it caught includes Flask-Login 0.6.2, which could not be imported with Werkzeug 3.0.0 until its next release 30
+days later.
+
+It misses breaks as well: on pydantic 2.0 at least 357 real ones are in the last column, because pydantic decides those names
+at run time. The review list is long wherever a changed method has a common name (`get`, `join`, `replace`).
+
+**On each library's own history.** For every commit that changed a public API, are the lines marked ❌ lines that commit had
+to edit? (Since 2023, the latest 40 such commits at most.)
+
+| library | commits | edited / marked ❌ | edited uses of a removed name that the report lists |
+|---|---|---|---|
+| click | 11 | 33 / 33 | 87% |
+| Flask | 8 | 51 / 51 | 85% |
+| Werkzeug | 40 | 300 / 300 | 90% |
+| fastapi | 32 | 187 / 189 — the other two import a module the commit deleted | 81% |
+| pydantic | 40 | 19 / 19 | 84% |
+| huggingface_hub | 40 | 35 / 35 | 89% |
+| Prefect | 10, since 2026-05 | 16 / 16 | 100% |
+
+Earlier versions of this table were too generous. A commit that deprecates a name edits its uses too, and those were counted
+as breaks although the name still worked: 72 of click's 109, for example.
 
 **Live pull requests.** Every open, non-draft PR updated since 2026-11-08 that touches Python, at its latest commit,
 across Prefect, fastapi, pydantic, pydantic-settings, huggingface_hub, click and flask, rules only (2026-12-08): 136 PRs,
@@ -135,7 +159,7 @@ nothing posted. No verified break and one item for a person. In an earlier sweep
 removes `APIRouter.app` because Starlette's `Router`, an external base class, provides it) became a rule, as did every
 false positive found on the way.
 
-**Fixes.** Hiding one file's edits from its commit and asking for a fix: on click, 11 of 13 files got a fix that holds up to
+**Fixes** (measured 2026-10, before the rules above were corrected). Hiding one file's edits from its commit and asking for a fix: on click, 11 of 13 files got a fix that holds up to
 *runs*. Few match the author's edit exactly — most are working alternatives — and every rejection inspected was right
 (for example, an import fix for a script that also used a dependency the change had removed).
 
@@ -143,7 +167,8 @@ false positive found on the way.
 (48/48 at 0.5, 50/50 on 14 adversarial cases — kwargs dicts, `partial`, wrappers, subclasses, aliases); a planted misleading
 comment never flipped a verdict, so comments are stripped from evidence. Thresholds: reach ≥ 0.7 / < 0.4, break ≥ 0.8.
 
-Reproduce: `spike/history_bench.py <repo> <package> --search src --since <date>`, `spike/pr_sweep.py --estate <manifest>`,
+Reproduce: `spike/cross_repo.py <repo> <package> <old> <new> --before <release date> <projects>`,
+`spike/history_bench.py <repo> <package> --search src --since <date>`, `spike/pr_sweep.py --estate <manifest>`,
 `spike/fix_bench.py <repo> <package> --rows <history rows>`, `spike/head_scan.py <repo> <package>`.
 
 ## Known limits
@@ -151,8 +176,9 @@ Reproduce: `spike/history_bench.py <repo> <package> --search src --since <date>`
 - **Python only.** The routes lens reads consumers in any language; the API lens reads Python.
 - **Behaviour changes are invisible by design.** A new default, a changed return value or a slower query changes no
   signature; settings defaults get an advisory row, nothing more.
-- **Unknown receivers** (`x.method(...)`) are matched by method name; when the consumer defines a same-named member itself,
-  a "breaks" answer is capped to review. On very large PRs the review list can be long.
+- **Unknown receivers** (`x.method(...)`) are matched by method name and never marked ❌ by a rule: `", ".join(x)` looks
+  like pandas' `Index.join`. They go to review, so that list can be very long.
+- **Names decided at run time** (a module `__getattr__` built by a helper) go to review, even when they are really gone.
 - **Members provided by an external base class** cannot be checked (its source is not in the repository), so their removal
   is never verified — it goes to review.
 - A branch whose copy of a library is behind the trunk is API-compatible yet behaviourally stale; it is reported as a
@@ -164,6 +190,7 @@ Reproduce: `spike/history_bench.py <repo> <package> --search src --since <date>`
 aftershock/contracts.py        griffe wrapper, Finding, re-export map, library module list, name bindings
 aftershock/reach.py            AST candidates: imports and re-exports, receivers, aliases, scopes, ambiguity
 aftershock/rules.py            the one deterministic router (CLI and benchmarks share it); inheritance and still-bound checks
+aftershock/guards.py           code that already handles both versions: version checks, caught imports
 aftershock/positional.py       signature rules: moved, newly required, kind-changed, removed-and-passed-positionally
 aftershock/verify.py           optional model claims (reach, break) with calibrated thresholds; review on any failure
 aftershock/fix.py              proposed fixes: keyword rewrite, moved import, analogy from the change's own edits

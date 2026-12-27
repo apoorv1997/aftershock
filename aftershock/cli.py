@@ -31,7 +31,8 @@ def api_impact(a):
                                                 per_query=a.per_query, max_queries=a.max_queries)
         print(f"  fetched {stats.pop('_files')} files across {len(stats)} queries")
     modules = contracts.library_modules(a.lib, a.package, a.old, a.search)
-    spans = reach.candidates(consumer, findings, exports=exports, skip_vendored=getattr(a, "github", False), modules=modules)
+    spans = reach.candidates(consumer, findings, exports=exports, skip_vendored=getattr(a, "github", False), modules=modules,
+                             owner=reach.library_owner(a.lib, a.old, a.search))
     if a.no_tests:
         spans = [s for s in spans if not reach.is_test_path(s.file)]
     print(f"Affected (candidate spans in {consumer}): {len(spans)}")
@@ -100,6 +101,8 @@ def report(spans, findings, a):
             else:
                 print(f"  {loc}:{s.line}  {s.finding.describe()}")
                 tag = "  [ambiguous: the consumer defines a same-named member; receiver type unknown]" if v.ambiguous else ""
+                if s.guard == "checked" and status == "needs_review":
+                    tag = "  [behind a check of the library's version or features]"
                 print(f"      reach={v.reach:.2f}  break={v.break_choice} ({v.break_confidence:.2f}){tag}")
         if len(shown) < len(groups[status]):
             print(f"{'- ' if md else '  '}... {len(groups[status]) - len(shown)} more")

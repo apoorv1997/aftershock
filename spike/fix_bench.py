@@ -66,7 +66,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix="aftershock-fb-") as d:
             p = pathlib.Path(d, rel); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(old_src)
             spans = [s for s in reach.candidates(d, fs, exports=contracts.package_exports(a.lib, a.package, old, a.search),
-                                                 modules=contracts.library_modules(a.lib, a.package, old, a.search))
+                                                 modules=contracts.library_modules(a.lib, a.package, old, a.search),
+                                                 owner=reach.library_owner(a.lib, old, a.search))
                      if (s.line, s.finding.describe()) in set(items)]
             if not spans:
                 rec["outcome"] = "span not reproduced"; tally[rec["outcome"]] += 1; out.write(json.dumps(rec) + "\n"); continue

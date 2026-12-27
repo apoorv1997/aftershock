@@ -1416,3 +1416,268 @@ def test_removed_varargs_are_safe_only_when_nothing_landed_in_them(tmp_path):
         return positional.removed_param_breaks(call, contracts.Finding("pkg/m.py", 1, f"f({name})", "Parameter was removed"), "", lib, "old")
     assert rule("f(1)", "args") is False and rule("f(1, 2)", "args") is None
     assert rule("f(a=1)", "kw") is False and rule("f(1, x=2)", "kw") is None
+
+
+def _decided(tmp_path, old, new, app, finding):
+    """Rule verdict per line for a one-file consumer of a one-module library."""
+    from aftershock import rules
+    lib = _lib_with_two_versions(tmp_path, old, new)
+    c = tmp_path / "consumer"; c.mkdir()
+    (c / "app.py").write_text(textwrap.dedent(app))
+    spans = reach.candidates(c, [finding], owner=reach.library_owner(lib, "old"))
+    return {s.line: rules.decide(s, lib, "old", "new") for s in spans}
+
+
+def test_a_deprecated_name_the_module_still_serves_is_not_removed(tmp_path):
+    from aftershock import rules
+    new = textwrap.dedent("""
+        import warnings
+        class _Old: ...
+        def __getattr__(name):
+            if name in {"Old", "Older"}:
+                warnings.warn("deprecated", DeprecationWarning)
+                return globals()[f"_{name}"]
+            if name == "Gone":
+                raise AttributeError("Gone was removed, use New")
+            raise AttributeError(name)
+    """)
+    old = "class Old: ...\nclass Gone: ...\nclass Other: ...\n"
+    for i, (name, want) in enumerate((("Old", rules.RULE_COMPAT), ("Gone", rules.RULE_BREAK), ("Other", rules.RULE_BREAK))):
+        d = tmp_path / str(i); d.mkdir()
+        f = contracts.Finding("pkg/m.py", 1, name, "Public object was removed")
+        got = _decided(d, old, new, f"from pkg.m import {name}\n", f)
+        assert got == {1: want}, name
+
+
+def test_served_lazily_admits_what_it_cannot_tell():
+    raises = "def __getattr__(name):\n    raise AttributeError(name)\n"
+    assert contracts.served_lazily("x = 1\n", "Old") is False
+    assert contracts.served_lazily(raises, "Old") is False
+    assert contracts.served_lazily("def __getattr__(name):\n    return getattr(other, name)\n", "Old") is None
+    table = "_OLD = {'Old': 'new'}\ndef __getattr__(name):\n    if name in _OLD:\n        return load(_OLD[name])\n    raise AttributeError(name)\n"
+    assert contracts.served_lazily(table, "Old") is True and contracts.served_lazily(table, "Other") is False
+
+
+def test_code_behind_a_library_version_check_is_never_a_verified_break(tmp_path):
+    from aftershock import rules
+    f = contracts.Finding("pkg/m.py", 1, "f(ctx)", "Parameter was added as required")
+    got = _decided(tmp_path, "def f(a): ...\n", "def f(a, ctx): ...\n", """
+        import sys, pkg
+        from pkg.m import f
+        NEW = pkg.__version__ >= "2"
+        x = f(1) if not NEW else f(1, 2)
+        def early(a):
+            if NEW:
+                return f(a, 2)
+            return f(a)
+        def unrelated(a):
+            if sys.version_info >= (3, 12):
+                return f(a)
+            return f(a)
+        def named(a, pkg_version_ge_2):
+            if pkg_version_ge_2:
+                pass
+            else:
+                f(a)
+    """, f)
+    assert got[5] is got[9] is got[18] is rules.SKIPPED
+    assert got[12] is got[13] is rules.RULE_BREAK             # a Python version check says nothing about the library
+
+
+def test_an_import_whose_failure_is_caught_does_not_break(tmp_path):
+    from aftershock import rules
+    f = contracts.Finding("pkg/m.py", 1, "old", "Public object was removed")
+    got = _decided(tmp_path, "def old(): ...\n", "def new(): ...\n", """
+        try:
+            from pkg.m import old
+        except ImportError:
+            old = None
+        try:
+            from pkg.m import old as again
+        except ImportError as e:
+            raise RuntimeError("install pkg") from e
+        try:
+            def later():
+                from pkg.m import old as third
+        except ImportError:
+            pass
+        try:
+            from pkg.m import new
+        except ImportError:
+            from pkg.m import old as fourth
+    """, f)
+    assert got[3] is rules.RULE_COMPAT
+    assert got[7] is rules.RULE_BREAK                         # raises again: still broken
+    assert got[12] is rules.RULE_BREAK                        # runs later, outside the try
+    assert got[18] is rules.SKIPPED                           # the fallback, when the new name is missing
+
+
+def test_a_forks_own_classes_are_not_the_librarys(tmp_path):
+    f = contracts.Finding("pkg/m.py", 1, "Param.show(ctx)", "Parameter was added as required")
+    fork = "class Param:\n    def show(self): ...\nclass Option(Param):\n    def show(self): ...\n    def use(self): return self.show()\n"
+    assert _decided(tmp_path, "class Param:\n    def show(self): ...\n", "class Param:\n    def show(self, ctx): ...\n", fork, f) == {}
+
+
+def test_a_member_inherited_through_the_librarys_own_classes_is_found(tmp_path):
+    from aftershock import rules
+    old = "class Param:\n    def show(self): ...\nclass Option(Param): ...\nclass Arg(Param):\n    def show(self): ...\n"
+    f = contracts.Finding("pkg/m.py", 2, "Param.show(ctx)", "Parameter was added as required")
+    got = _decided(tmp_path, old, old.replace("def show(self)", "def show(self, ctx)"), """
+        from pkg.m import Option, Arg
+        class Mine(Option):
+            def help(self):
+                def write():
+                    return self.show()
+                return write()
+        class Theirs(Arg):
+            def help(self):
+                return self.show()
+    """, f)
+    assert got == {6: rules.RULE_BREAK}                       # Arg defines its own `show`, a different finding
+
+
+def test_a_removed_parameter_the_library_still_accepts_is_not_a_verified_break(tmp_path):
+    """huggingface_hub 1.0: a decorator drops `proxies` with a warning, but knows nothing about `task`."""
+    from aftershock import rules
+    old = "def get(url, proxies=None, task=None): ...\ndef load(a, proxies=None): ...\ndef plain(a, proxies=None): ...\n"
+    new = textwrap.dedent("""
+        def drops_old(fn):
+            def inner(*args, **kwargs):
+                kwargs.pop("proxies", None)
+                return fn(*args, **kwargs)
+            return inner
+        @drops_old
+        def get(url): ...
+        def load(a, **options): ...
+        def plain(a): ...
+    """)
+    want = {("get", "proxies"): rules.SKIPPED, ("get", "task"): rules.RULE_BREAK,
+            ("load", "proxies"): rules.SKIPPED, ("plain", "proxies"): rules.RULE_BREAK}
+    for i, ((fn, param), verdict) in enumerate(want.items()):
+        d = tmp_path / str(i); d.mkdir()
+        f = contracts.Finding("pkg/m.py", 1, f"{fn}({param})", "Parameter was removed")
+        assert _decided(d, old, new, f"from pkg.m import {fn}\n{fn}('a', {param}=1)\n", f) == {2: verdict}, (fn, param)
+
+
+def test_a_decorator_is_read_through_the_packages_reexports(tmp_path):
+    import subprocess
+    from aftershock import rules
+    lib = _lib_with_two_versions(tmp_path, "def get(url, proxies=None, task=None): ...\n",
+                                 "from .utils import checked\n@checked\ndef get(url): ...\n")
+    u = pathlib.Path(lib) / "pkg/utils"; u.mkdir()
+    (u / "__init__.py").write_text("from ._checks import checked\n")
+    (u / "_checks.py").write_text("def checked(fn):\n    def inner(*a, **k):\n        k.pop('proxies', None)\n        return fn(*a, **k)\n    return inner\n")
+    git = ["git", "-C", lib, "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "add", "-A"], check=True); subprocess.run([*git, "commit", "-q", "-m", "utils"], check=True)
+    accepted = lambda p: rules.still_accepted(contracts.Finding("pkg/m.py", 1, f"get({p})", "Parameter was removed"), lib, "HEAD")
+    assert accepted("proxies") is True and accepted("task") is False
+
+
+def test_a_name_that_moved_but_is_still_exported_is_not_removed(tmp_path):
+    """pydantic 2.0: `from pydantic import validator` works, `pydantic.class_validators` lost its definition."""
+    import subprocess
+    from aftershock import rules
+    lib = _lib_with_two_versions(tmp_path, "def kept(): ...\ndef gone(): ...\ndef maybe(): ...\n", "x = 1\n")
+    git = ["git", "-C", lib, "-c", "user.email=t@t", "-c", "user.name=t"]
+    init = pathlib.Path(lib) / "pkg/__init__.py"
+    for tag, src in (("a", "from .m import kept, gone, maybe\n"),
+                     ("b", "from typing import TYPE_CHECKING\nfrom .n import kept\nif TYPE_CHECKING:\n    from .n import maybe\n")):
+        init.write_text(src)
+        subprocess.run([*git, "add", "-A"], check=True); subprocess.run([*git, "commit", "-q", "-m", tag], check=True)
+        subprocess.run([*git, "tag", tag], check=True)
+    c = tmp_path / "consumer"; c.mkdir()
+    (c / "app.py").write_text("import pkg\nfrom pkg import kept as k\npkg.kept()\npkg.gone()\npkg.maybe()\nfrom pkg.m import kept\n")
+    fs = [contracts.Finding("pkg/m.py", 1, n, "Public object was removed") for n in ("kept", "gone", "maybe")]
+    spans = reach.candidates(c, fs, exports=contracts.package_exports(lib, "pkg", "a"))
+    got = {s.line: rules.decide(s, lib, "a", "b") for s in spans}
+    assert got[3] is rules.RULE_COMPAT and got[4] is rules.RULE_BREAK
+    assert got[5] is rules.SKIPPED                            # bound for type checkers only
+    assert got[6] is rules.RULE_BREAK                         # the old module really lost it
+
+
+def test_a_getattr_built_elsewhere_is_left_for_a_person():
+    assert contracts.served_lazily("from ._migration import make\n__getattr__ = make(__name__)\n", "Old") is None
+    table = "NAMES = {'api': ['Kept']}\n__getattr__, __dir__ = attach(__name__, submod_attrs=NAMES)\n"
+    assert contracts.served_lazily(table, "Kept") is True and contracts.served_lazily(table, "Old") is False
+
+
+def test_a_member_of_an_unknown_object_is_never_a_verified_break(tmp_path):
+    """pandas 2.0 changed `Index.join`; `", ".join(names)` has nothing to do with it."""
+    from aftershock import rules
+    old = "class Index:\n    def join(self, other, how='left'): ...\nclass Wide(Index): ...\n"
+    f = contracts.Finding("pkg/m.py", 2, "Index.join(how)", "Parameter kind was changed: positional or keyword -> keyword-only")
+    got = _decided(tmp_path, old, old.replace("other, how", "other, *, how"), """
+        from pkg.m import Index, Wide
+        i = Index()
+        w = Wide()
+        i.join(a, 'left')
+        w.join(a, 'left')
+        i.join(a)
+        ', '.join(a, 'left')
+        thing.join(a, 'left')
+        thing.join(a)
+    """, f)
+    assert got[5] is got[6] is rules.RULE_BREAK
+    assert got[7] is got[10] is rules.RULE_COMPAT             # does not reach `how`: works on any object
+    assert got[8] is got[9] is None
+
+
+def test_served_lazily_reads_a_fallback_hidden_from_type_checkers():
+    src = "import typing as t\nif not t.TYPE_CHECKING:\n    def __getattr__(name):\n        alts = {'Old': 'New'}\n        if name in alts:\n            return globals()[f'_{name}']\n        raise AttributeError(name)\n"
+    assert contracts.served_lazily(src, "Old") is True and contracts.served_lazily(src, "Other") is False
+
+
+def test_a_parameter_renamed_in_place_does_not_break_positional_calls(tmp_path):
+    """pydantic b09e06ce: `field_validator(__field)` became `field_validator(field, /)`."""
+    from aftershock import rules
+    old = "def f(__x, y=0): ...\ndef g(a, b, c=0): ...\n"
+    new = "def f(x, /, y=0): ...\ndef g(a, c=0): ...\n"
+    app = "from pkg.m import f, g\nf(1)\nf(__x=1)\ng(1, 2)\ng(1, 2, 3)\n"
+    for i, (sym, want) in enumerate((("f(__x)", {2: None, 3: rules.RULE_BREAK}), ("g(b)", {4: rules.RULE_BREAK, 5: rules.RULE_BREAK}))):
+        d = tmp_path / str(i); d.mkdir()
+        assert _decided(d, old, new, app, contracts.Finding("pkg/m.py", 1, sym, "Parameter was removed")) == want
+
+
+def test_a_class_method_that_became_static_does_not_break_its_callers(tmp_path):
+    """pydantic 202d379f: griffe reports `cls` as removed and every other parameter as moved."""
+    from aftershock import rules
+    old = "class C:\n    @classmethod\n    def make(cls, a, b=0): ...\n"
+    new = "class C:\n    @staticmethod\n    def make(a, b=0): ...\n"
+    app = "from pkg.m import C\nC.make(1)\nC.make(1, 2)\n"
+    for i, (sym, msg) in enumerate((("C.make(cls)", "Parameter was removed"), ("C.make(a)", "Positional parameter was moved"))):
+        d = tmp_path / str(i); d.mkdir()
+        got = _decided(d, old, new, app, contracts.Finding("pkg/m.py", 3, sym, msg))
+        assert got and all(v is rules.RULE_COMPAT for v in got.values()), sym
+
+
+def test_calls_inside_an_override_do_not_decide_it(tmp_path):
+    """geopandas defines `interpolate` and calls shapely's `interpolate` in its body; pandas' own change is unrelated."""
+    old = "class Series:\n    def clip(self, a, axis=0): ...\n"
+    app = "from pkg.m import Series\nclass Mine(Series):\n    def clip(self, a, b):\n        return other.clip(self, a, b)\n"
+    f = contracts.Finding("pkg/m.py", 2, "Series.clip(axis)", "Parameter kind was changed: positional or keyword -> keyword-only")
+    assert _decided(tmp_path, old, old.replace("a, axis", "a, *, axis"), app, f)[3] is None
+
+
+def test_a_functions_own_cls_parameter_is_counted(tmp_path):
+    """werkzeug's `parse_cookie(header, cls=None)`: `cls` is an ordinary argument there."""
+    from aftershock import rules
+    f = contracts.Finding("pkg/m.py", 1, "parse(cls)", "Parameter was removed")
+    got = _decided(tmp_path, "def parse(header, cls=None): ...\n", "def parse(header): ...\n",
+                   "from pkg.m import parse\nparse(1)\nparse(1, dict)\n", f)
+    assert got == {2: rules.RULE_COMPAT, 3: rules.RULE_BREAK}
+
+
+def test_uses_of_a_name_bound_by_a_fallback_import_are_not_verified(tmp_path):
+    """Sphinx tries `jinja2.pass_context` and falls back to the removed `contextfunction` under the same name."""
+    from aftershock import rules
+    f = contracts.Finding("pkg/m.py", 1, "old", "Public object was removed")
+    got = _decided(tmp_path, "def old(): ...\n", "def new(): ...\n", """
+        try:
+            from pkg.m import new as fn
+        except ImportError:
+            from pkg.m import old as fn
+        from pkg.m import old
+        fn()
+        old()
+    """, f)
+    assert got[7] is rules.SKIPPED and got[8] is rules.RULE_BREAK

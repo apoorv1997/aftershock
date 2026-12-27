@@ -189,3 +189,67 @@ Same commits as the cutoffs above, old rules -> new, with the stored model answe
 lines; review 1166 -> 1125; calls dropped as look-alikes 1125 -> 582. Of the calls that used to be dropped, 41 now go to
 review. The 40 spans newly settled as safe on a line the commit edited were read one by one: none is a break. 6 spans
 that only the new rules send to the model have no stored answer and are not counted.
+
+## 2026-12-27 other people's projects
+
+Every benchmark above scores a library's own repository, where a commit's edits stand in for the truth. This one runs a
+release against projects that use the library (`spike/cross_repo.py`): the last source release before the library's own,
+rules only, tests excluded. Each name or argument marked broken was then tried on an install of the new version.
+
+The first run was poor. Of 27 lines marked broken by click 8.2.0, 4 were. The causes, and what the rules do now:
+
+| cause | example | now |
+|---|---|---|
+| deprecated, still served by a module `__getattr__` | click `MultiCommand` | compatible when the code provably returns it, else review |
+| moved, still exported where the consumer imports it | `from pydantic import validator` | judged at the path the consumer wrote |
+| the code checks the library's version or features | `x.f() if CLICK_82 else x.f(ctx)` | review |
+| the import's failure is caught | `except ImportError: f = None` | compatible; uses of a name bound by a fallback import go to review |
+| a removed argument is accepted and ignored | huggingface_hub 1.0 `proxies` | review when a decorator names it, or the signature has `**kwargs` |
+| renamed in place, passed by position | pydantic `__field` to `field, /` | review |
+| a class method became static | pydantic `from_annotation` | `cls` is never a caller's argument |
+| the object before the dot has no known type | `", ".join(x)` and pandas `Index.join` | never a verified break by rule |
+| became keyword-only | `s.fillna(0)` | breaks only calls long enough to reach the parameter |
+| a call inside an override's body | geopandas `interpolate` | says nothing about the override |
+| a fork's own classes | asyncclick | not candidates |
+
+Marked broken / really broken, first scored -> final code. The first score of click, Werkzeug, Flask and huggingface_hub is
+the code before any of these rules; pydantic and pandas were first scored part-way through.
+
+| release | projects | first | final |
+|---|---|---|---|
+| click 8.1.8 -> 8.2.0 | 30 | 27 / 4 | 3 / 3 |
+| Werkzeug 2.3.7 -> 3.0.0 (moto left out: too large) | 29 | 20 / 19 | 19 / 19 |
+| Flask 2.2.5 -> 2.3.0 | 34 | 4 / 4 | 4 / 4 |
+| huggingface_hub 0.36.0 -> 1.0.0 | 28 | 64 / 39 | 39 / 39 |
+| pydantic 1.10.9 -> 2.0 | 27 | 680 / 376 | 17 / 17 |
+| pandas 1.5.3 -> 2.0.0 | 25 | 1072 / not counted | 2 / 2 |
+
+The cost is recall. On click, two real breaks on objects of unknown type moved to review; on pydantic 2.0, 357 did, because
+its `__getattr__` is built by a helper. One break was gained: Typer 0.15.3 `core.py:501` calls a method it inherits through
+two click classes from a nested function.
+
+Those six releases taught the rules, so they cannot measure them. Three releases no rule had seen were then scored once:
+
+| release | projects | marked broken | really broken |
+|---|---|---|---|
+| Jinja 3.0.3 -> 3.1.0 | 30 | 28 | 26 |
+| packaging 21.3 -> 22.0 | 31 | 8 | 8 |
+| urllib3 1.26.15 -> 2.0.0 | 29 | 3 | 3 |
+
+Both false alarms were Sphinx using a name bound by a fallback import. That became a rule too, so the next honest measurement
+needs new releases.
+
+History, rules only, the same commits and API diffs (`--since 2023-01-01 --max-commits 40`), before -> after:
+
+| library | marked broken | on edited lines | review |
+|---|---|---|---|
+| click | 109 -> 33 | 109 -> 33 | 9 -> 9 |
+| Flask | 74 -> 51 | 74 -> 51 | 423 -> 425 |
+| fastapi | 194 -> 189 | 188 -> 187 | 311 -> 316 |
+| pydantic | 52 -> 19 | 30 -> 19 | 173 -> 189 |
+| Werkzeug | 435 -> 300 | 435 -> 300 | 860 -> 815 |
+| huggingface_hub | 35 -> 35 | 35 -> 35 | 182 -> 182 |
+| Prefect, latest 10 commits | 16 -> 16 | 16 -> 16 | 6 -> 6 |
+
+No line became newly broken. 222 lines in click, Flask and Werkzeug went from broken to compatible; each name was imported
+from the library at that commit, and all 222 work. They were deprecations: the commit edited the uses, but nothing failed.

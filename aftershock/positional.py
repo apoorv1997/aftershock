@@ -63,10 +63,16 @@ def _def_at(lib_root: str, ref: str, path: str, object_name: str):
         return None
 
 
+def _passed_by_position(fn, object_name: str) -> list[str]:
+    """Positional parameters a caller fills in: a method's own `self` or `cls` is not one of them."""
+    names = [a.arg for a in fn.args.posonlyargs + fn.args.args]
+    return names[1:] if "." in object_name and names[:1] in (["self"], ["cls"]) else names
+
+
 def positional_params(lib_root: str, ref: str, path: str, object_name: str) -> list[str] | None:
     """Names of the parameters accepted positionally (excluding self) by `object_name` at `ref`."""
     fn = _def_at(lib_root, ref, path, object_name)
-    return None if fn is None else [a.arg for a in fn.args.posonlyargs + fn.args.args if a.arg != "self"]
+    return None if fn is None else _passed_by_position(fn, object_name)
 
 
 def required_params(lib_root: str, ref: str, path: str, object_name: str) -> list[str] | None:
@@ -74,7 +80,7 @@ def required_params(lib_root: str, ref: str, path: str, object_name: str) -> lis
     fn = _def_at(lib_root, ref, path, object_name)
     if fn is None:
         return None
-    pos = [a.arg for a in fn.args.posonlyargs + fn.args.args if a.arg != "self"]
+    pos = _passed_by_position(fn, object_name)
     n_def = len(fn.args.defaults)
     r = pos[: len(pos) - n_def] if n_def else pos
     return r + [a.arg for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults) if d is None]
@@ -121,7 +127,7 @@ def added_required_breaks(code: str, finding: Finding, receiver: str = "", alias
 
 
 def removed_param_breaks(code: str, finding: Finding, alias: str = "", lib_root: str | None = None,
-                         old_ref: str | None = None) -> bool | None:
+                         old_ref: str | None = None, new_ref: str | None = None) -> bool | None:
     """`f(param): Parameter was removed`, on a call whose callee resolved to the library object. Breaks if
     the call passes the parameter by keyword or positionally — its index in the OLD signature within the
     positional arguments (`load("x", "r1")` after its second parameter was removed: keyword-only matching
@@ -146,16 +152,21 @@ def removed_param_breaks(code: str, finding: Finding, alias: str = "", lib_root:
         fn = _def_at(lib_root, old_ref, finding.path, finding.object_name) if lib_root and old_ref else None
         if fn is None:
             return None
-        old = [a.arg for a in fn.args.posonlyargs + fn.args.args if a.arg != "self"]
+        old = _passed_by_position(fn, finding.object_name)
         if fn.args.vararg and finding.parameter == fn.args.vararg.arg:
             return None if len(n.args) > len(old) else False         # some arguments landed in the removed *args
         if fn.args.kwarg and finding.parameter == fn.args.kwarg.arg:
             return None if kws - set(old) - {a.arg for a in fn.args.kwonlyargs} else False
-        return finding.parameter in old and old.index(finding.parameter) < len(n.args)
+        if finding.parameter not in old or old.index(finding.parameter) >= len(n.args):
+            return False
+        # renamed in place (`__field` -> `field, /`): the value still lands in the same slot, under a new name
+        slot, new = old.index(finding.parameter), positional_params(lib_root, new_ref, finding.path, finding.object_name) if new_ref else None
+        return None if new and slot < len(new) and len(n.args) <= len(new) and new[slot] not in old else True
     return None
 
 
-def kind_changed_breaks(code: str, finding: Finding, alias: str = "") -> bool | None:
+def kind_changed_breaks(code: str, finding: Finding, alias: str = "", lib_root: str | None = None,
+                        old_ref: str | None = None) -> bool | None:
     """`f(param): Parameter kind was changed: positional or keyword -> positional-only` (or -> keyword-only).
     A call breaks if it passes the parameter in the form the new kind forbids (`f(name=x)` once `name` is
     positional-only)."""
@@ -177,7 +188,13 @@ def kind_changed_breaks(code: str, finding: Finding, alias: str = "") -> bool | 
             if to_positional_only:
                 return None if not by_keyword and any(k.arg is None for k in n.keywords) else by_keyword
             if to_keyword_only:
-                return not by_keyword and bool(n.args)   # passed positionally (approximation: any positional)
+                if by_keyword or not n.args:
+                    return False
+                if any(isinstance(x, ast.Starred) for x in n.args):
+                    return None
+                # `s.fillna(0)` passes the first parameter; only a call long enough to reach this one breaks
+                old = positional_params(lib_root, old_ref, finding.path, finding.object_name) if lib_root and old_ref else None
+                return old.index(finding.parameter) < len(n.args) if old and finding.parameter in old else None
             return None
     return None
 

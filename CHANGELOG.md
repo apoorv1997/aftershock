@@ -24,6 +24,20 @@
 - `f(*args)` is no longer counted as one positional argument, and an unreadable signature no longer reads as safe.
 - The model's cutoffs are re-derived on public repositories only, and unchanged; `history_bench.py --ask-all` reproduces the
   data.
+- Far fewer false breaks on other projects' code. Checked against real installs of six library releases, these no longer
+  count as verified breaks:
+  - A deprecated name the library still serves through a module `__getattr__` (click's `MultiCommand`), or one whose
+    definition moved while the package keeps exporting it (`from pydantic import validator`).
+  - Code behind a check of the library's version or features, and an import whose `ImportError` is caught.
+  - A removed argument the library still takes and ignores, through a decorator or `**kwargs` (`proxies` in
+    huggingface_hub 1.0).
+  - A parameter renamed in place, on calls that pass it by position.
+  - A method of an object whose type is not known: `", ".join(x)` is not pandas' `Index.join`. These go to review.
+  - A fork's own classes (asyncclick is not click).
+- A parameter that became keyword-only breaks only calls that pass enough positional arguments to reach it.
+- `self.method()` is followed through the library's own class hierarchy, and inside nested functions. This finds a break in
+  Typer that was missed.
+- README: the evidence now says what each number measures. Earlier tables counted deprecations as breaks.
 - README: a real break it catches (Prefect's CLI rewrite and the script it left broken for 145 days), with the command
   to reproduce it.
 
