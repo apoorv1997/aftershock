@@ -88,10 +88,12 @@ Spend caps: `--budget-usd` per run (default $0.02; skipped spans are reported fo
 |---|---|
 | ❌ verified consequence | the code uses the changed API and the change breaks it — `file:line` and the finding |
 | ❓ for a person | evidence exists but the receiver's type or the intent is unclear, or a cap stopped the call |
+| only the name matches | `x.append(...)` when a class lost `append` and nothing says what `x` is: one entry per change, with three example lines |
 | ✅ still valid | the use was checked and still works after the change |
 | not reached | a look-alike: the same name on a different object or library |
 
-Production code is listed before tests; `--no-tests` drops tests. A new or changed settings default is reported as an
+Production code is listed before tests; `--no-tests` drops tests. Long lists are cut to a few lines per
+change; `--all` prints every line and `--json` always holds them. A new or changed settings default is reported as an
 advisory ⚠️ row with the charts that set the key — no signature changes, so only a person can judge it.
 
 ## Proposed fixes, and whether they hold up
@@ -119,23 +121,25 @@ Rules only, no API key; method and every number in [`spike/CALIBRATION.md`](spik
 **On other people's projects.** Nine library releases, each run against the last version its users had published before it
 came out. Every name and argument behind a ❌ was tried on an install of the new version.
 
-| release | projects | marked ❌ | really broken | left for a person |
-|---|---|---|---|---|
-| Werkzeug 3.0.0 | 29 | 19 | 19 | 507 |
-| click 8.2.0 | 30 | 3 | 3 | 14 |
-| huggingface_hub 1.0.0 | 28 | 39 | 39 | 241 |
-| Flask 2.3.0 | 34 | 4 | 4 | 23 |
-| pydantic 2.0 | 27 | 17 | 17 | 1,267 |
-| pandas 2.0.0 | 25 | 2 | 2 | 6,731 |
-| Jinja 3.1.0, packaging 22.0, urllib3 2.0.0 | 90 | 39 | 37 | 500 |
+| release | projects | marked ❌ | really broken | lines for a person | only the name matches |
+|---|---|---|---|---|---|
+| Werkzeug 3.0.0 | 29 | 19 | 19 | 14 | 139 lines, 5 entries |
+| click 8.2.0 | 30 | 3 | 3 | 12 | 2 lines, 1 entry |
+| huggingface_hub 1.0.0 | 28 | 39 | 39 | 143 | 50 lines, 6 entries |
+| Flask 2.3.0 | 34 | 4 | 4 | 23 | none |
+| pydantic 2.0 | 27 | 17 | 17 | 987 | 245 lines, 11 entries |
+| pandas 2.0.0 | 25 | 2 | 2 | 401 | 3,608 lines, 119 entries |
+| Jinja 3.1.0, packaging 22.0, urllib3 2.0.0 | 90 | 39 | 37 | 54 | 61 lines, 6 entries |
+| marshmallow 4.0.0 | 19 | 9 | 9 | 37 | 10 lines, 3 of them real breaks |
 
 The first six releases are where the rules were fixed, so they show the known mistakes are gone, not how often a new one
-will appear. The last row is the fair test: three releases no rule had seen, scored once. Its two false alarms are now a rule
-too. What it caught includes Flask-Login 0.6.2, which could not be imported with Werkzeug 3.0.0 until its next release 30
+will appear. The last two rows are the fair tests of ❌: releases no rule had seen, scored once. The two false alarms are now a
+rule too. Only marshmallow is a fair test of the last two columns, and its three misplaced breaks
+(`schema_class(context=...)`, a class held in a variable) now get their own lines. What it caught includes Flask-Login 0.6.2, which could not be imported with Werkzeug 3.0.0 until its next release 30
 days later.
 
-It misses breaks as well: on pydantic 2.0 at least 357 real ones are in the last column, because pydantic decides those names
-at run time. The review list is long wherever a changed method has a common name (`get`, `join`, `replace`).
+It misses breaks as well: on pydantic 2.0 at least 357 real ones are left for a person, because pydantic decides those names
+at run time. The last column can hide a real break too: one pandas `append(..., ignore_index=True)` is in there.
 
 **On each library's own history.** For every commit that changed a public API, are the lines marked ❌ lines that commit had
 to edit? (Since 2023, the latest 40 such commits at most.)
@@ -144,7 +148,7 @@ to edit? (Since 2023, the latest 40 such commits at most.)
 |---|---|---|---|
 | click | 11 | 33 / 33 | 87% |
 | Flask | 8 | 51 / 51 | 85% |
-| Werkzeug | 40 | 300 / 300 | 90% |
+| Werkzeug | 40 | 300 / 300 | 88% |
 | fastapi | 32 | 187 / 189 — the other two import a module the commit deleted | 81% |
 | pydantic | 40 | 19 / 19 | 84% |
 | huggingface_hub | 40 | 35 / 35 | 89% |

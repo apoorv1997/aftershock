@@ -6,12 +6,18 @@ layer's job — matching by token alone has real false positives (httpx `app=` o
 transports vs clients)."""
 from __future__ import annotations
 
+import argparse
 import ast
 import builtins
+import datetime
 import functools
+import io
+import logging
 import pathlib
+import re
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -37,9 +43,59 @@ class Span:
     known: bool = True        # a member: is the object before the dot known to be the finding's class (or one that inherits it)?
     path: str = ""            # the name as the consumer reaches it: `click.MultiCommand`, defined in click.core
     guard: str = ""           # the consumer handles both versions here: "caught" or "checked" (see guards.guard)
+    renamed: bool = False     # only a keyword matches: the call goes to a function of another name
 
 
 _BUILTINS = frozenset(dir(builtins))
+
+# calls that return a plain Python value whatever they are given
+_PLAIN_BUILTINS = {"list", "dict", "set", "tuple", "frozenset", "str", "bytes", "int", "float", "bool", "len", "sorted", "repr",
+                   "format", "open", "range"}
+_PLAIN_STDLIB = {"logging.getLogger", "pathlib.Path", "re.compile", "io.StringIO", "io.BytesIO", "json.dumps", "os.getenv",
+                 "collections.OrderedDict", "collections.defaultdict", "collections.Counter", "collections.deque"}
+
+
+def is_plain(node: ast.AST | None, imports: dict[str, str], own: set[str] | frozenset = frozenset()) -> bool:
+    """Is this expression certainly a plain Python value (`[]`, `", "`, `dict(...)`, `logging.getLogger(...)`), so never an
+    object of the library? `own` holds names the file defines itself, which may hide a builtin."""
+    if isinstance(node, (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Set, ast.Dict, ast.ListComp, ast.SetComp,
+                         ast.DictComp, ast.GeneratorExp)):
+        return True
+    if isinstance(node, ast.BinOp):
+        return isinstance(node.op, ast.Mod) and isinstance(node.left, (ast.Constant, ast.JoinedStr))      # "%s" % x
+    if not isinstance(node, ast.Call):
+        return False
+    if isinstance(node.func, ast.Name) and node.func.id in _PLAIN_BUILTINS:
+        return node.func.id not in imports and node.func.id not in own
+    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, (ast.Constant, ast.JoinedStr)):
+        return True                                   # ", ".join(x), "{}".format(x)
+    d = _dotted(node.func)
+    return bool(d) and d.split(".")[0] in imports and resolve(d, imports, {}) in _PLAIN_STDLIB
+
+
+def plain_names(tree: ast.AST, imports: dict[str, str], own: set[str]) -> tuple[set[str], set[str]]:
+    """Names that every binding in this file sets to a plain Python value (`names = []`), and every name the file binds."""
+    values: dict[str, list[ast.AST | None]] = {}
+    known = {}                                        # binding targets whose value is visible
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Name):
+                    known[t] = n.value
+        elif isinstance(n, ast.AnnAssign) and n.value is not None:
+            known[n.target] = n.value
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            values.setdefault(n.id, []).append(known.get(n))
+        elif isinstance(n, ast.arg):
+            values.setdefault(n.arg, []).append(None)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            values.setdefault(n.name, []).append(None)
+        elif type(n).__name__ in ("MatchAs", "MatchStar") and n.name or type(n).__name__ == "MatchMapping" and n.rest:
+            values.setdefault(getattr(n, "name", None) or n.rest, []).append(None)
+    own = own | set(values)                           # a local variable may hide a builtin: `list = frame.make`
+    return {name for name, vs in values.items() if name not in imports
+            and all(v is not None and is_plain(v, imports, own) for v in vs)}, own
 
 
 def class_members(cls: ast.ClassDef) -> set[str]:
@@ -259,6 +315,41 @@ def library_owner(lib_root: str, ref: str, search: str | None = None) -> Callabl
     return owner
 
 
+# members that ordinary Python objects have too: `x.append(...)` says little about what `x` is
+_COMMON_MEMBERS = frozenset(m for t in (str, bytes, int, float, list, tuple, dict, set, io.TextIOWrapper, pathlib.Path, logging.Logger,
+                                        re.Pattern, re.Match, datetime.datetime, argparse.Namespace, BaseException, threading.Thread,
+                                        subprocess.CompletedProcess)
+                            for m in dir(t))
+
+
+def unchanged_members(lib_root: str, old_ref: str, new_ref: str, package: str, findings: list[Finding],
+                      search: str | None = None) -> set[str]:
+    """Members that some class of the library has in both versions with no change reported against it. pandas dropped
+    `PythonParser.columns`, but `DataFrame.columns` is as it was, so `x.columns` alone does not show a problem."""
+    changed = {(f.object_name.split(".")[-2], f.object_name.split(".")[-1]) for f in findings if "." in f.object_name}
+
+    def members(ref):
+        ls = subprocess.run(["git", "-C", lib_root, "ls-tree", "-r", "--name-only", ref, f"{search}/{package}" if search else package],
+                            capture_output=True, text=True).stdout
+        return {(path, n.name, m) for path in ls.splitlines() if path.endswith(".py") and not is_test_path(path)
+                for n in ast.walk(_library_module(lib_root, ref, path) or ast.Module([], [])) if isinstance(n, ast.ClassDef)
+                for m in class_members(n) if (n.name, m) not in changed}
+    # in both: pydantic 2.0 carries a copy of its first version, whose classes are not the ones in use
+    return {m for _, _, m in members(old_ref) & members(new_ref)}
+
+
+def name_only(s: Span, unchanged: set[str] | frozenset = frozenset()) -> bool:
+    """Does nothing but a shared name link this line to the change? Such a line is listed under its change, not on its own.
+    True when only a keyword matches, or when the object's type is unknown and either ordinary Python objects or unchanged
+    classes of the library have a member of that name, or the change is in the library's own tests."""
+    if s.renamed:
+        return True
+    if "." not in s.finding.object_name or s.known or s.receiver == "self":
+        return False
+    member = s.finding.object_name.split(".")[-1]
+    return is_test_path(s.finding.path) or member in _COMMON_MEMBERS or member in unchanged
+
+
 def default_changes(consumer_root: str | pathlib.Path, findings: list[Finding]) -> dict[Finding, int]:
     """For each `Parameter default was changed` finding: how many calls of that object omit the parameter."""
     root = pathlib.Path(consumer_root)
@@ -300,6 +391,21 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
 
     package = findings[0].module.split(".")[0] if findings else ""
 
+    def handed_on(fs: list[Finding], node: ast.Call, imports: dict[str, str]) -> Finding | None:
+        """`functools.partial(pkg.load, region=1)` passes the keyword to the function it is given."""
+        for x in node.args:
+            r = resolve(_dotted(x) or "", imports, exports)
+            for f in fs:
+                if r.startswith(package + ".") and r.split(".")[-1] in (f.object_name.split(".")[-1], f.object_name.removesuffix(".__init__")):
+                    return f
+        return None
+
+    def may_hold_it(func: ast.AST) -> bool:
+        """`schema_class(context=x)`, `self.factory(context=x)`: a variable may hold the changed class or function."""
+        if isinstance(func, ast.Name):
+            return func.id not in def_mentions and func.id not in _BUILTINS
+        return isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self" and func.attr not in def_mentions
+
     def pick(fs: list[Finding], node: ast.Call, imports: dict[str, str], rel_names=frozenset(),
              local_classes=frozenset(), local_defs=None) -> Finding | None:
         callee = _callee(node)
@@ -315,6 +421,9 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                     if not (r == package or r.startswith(package + ".") or (_dotted(node.func.value) or "").split(".")[0] in rel_names):
                         return None
                 return f
+        given = handed_on(fs, node, imports)
+        if given:
+            return given
         # `httpx.Client(http2=True)`, or `ASGITransport(app=app)` imported from httpx, is a different API
         # of the same library than the finding: not a candidate. A callee imported from anywhere else
         # (`api_pb.ListOrdersRequest(region=...)`) is another package's API. A class defined in this file
@@ -326,6 +435,10 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
             return None
         if callee in local_classes:
             return None
+        if d.split(".")[0] in imports and d.split(".")[0] not in rel_names:
+            return None                        # `import typer; typer.confirm(default=True)`
+        if isinstance(node.func, ast.Name) and callee in _BUILTINS and callee != "dict":
+            return None                        # `print(x, file=f)`; `dict(...)` may be passed on as **kwargs
         heads = {f.object_name.split(".")[0] for f in fs} | {f.object_name.split(".")[-1] for f in fs}
         if local_defs and callee in local_defs:
             body = local_defs[callee]
@@ -468,6 +581,17 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
         lib_typed = _library_typed(tree, imports, exports, package)
         local_classes = {n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
         # `from <library module> import *` (or a relative one) may bind any name, builtins included
+        plain, hidden = plain_names(tree, imports, local_classes | {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))})
+
+        def plain_receiver(node: ast.AST) -> bool:
+            """`names.append(x)` after `names = []`, `", ".join(x)`, `os.path.join(x)`: not an object of the library."""
+            if not isinstance(node, ast.Attribute):
+                return False
+            head = (_dotted(node.value) or "").split(".")[0]
+            if head in imports and imports[head].split(".")[0] in sys.stdlib_module_names and imports[head].split(".")[0] != package:
+                return True
+            return is_plain(node.value, imports, hidden) or isinstance(node.value, ast.Name) and node.value.id in plain
+
         star_lib = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
                        and (n.level > 0 or (n.module or "").split(".")[0] == package) for n in ast.walk(tree))
         # module-level names this file defines itself: `DEFAULT_TIMEOUT = 5` is not the
@@ -491,7 +615,7 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
         def obj_ok(ref_node, f):
             # a member (`Headers.set`) is never reached by its bare name: `set(...)` is the builtin
             if "." in f.object_name and f.object_name.split(".")[-1] != "__init__":
-                if isinstance(ref_node, ast.Name):
+                if isinstance(ref_node, ast.Name) or plain_receiver(ref_node):
                     return False
                 if isinstance(ref_node, ast.Attribute) and isinstance(ref_node.value, ast.Name) and ref_node.value.id == "self":
                     return self_member_ok(ref_node, f)
@@ -624,6 +748,8 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
             cls_name = f.object_name.split(".")[-2]
             if isinstance(node.value, ast.Name) and node.value.id == "self":
                 return self_member_ok(node, f)
+            if plain_receiver(node):
+                return False
             # a receiver imported from outside the library is the consumer's own object, not the finding's
             # class: `settings.url` with `from app.config import settings` while the removed member lives on
             # `lib.config.Settings`. The evidence shown to the model does not include the import, so this
@@ -745,7 +871,8 @@ def candidates(consumer_root: str | pathlib.Path, findings: list[Finding], conte
                                 # pandas 1a561f8f): it may be a wrapper, so it stays a candidate — but the evidence cannot
                                 # show what it calls, so a model 'breaks' is capped to review
                                 import dataclasses
-                                spans[-1] = dataclasses.replace(spans[-1], ambiguous=True)
+                                spans[-1] = dataclasses.replace(spans[-1], ambiguous=True, 
+                                                                renamed=not (handed_on([f], node, imports) or may_hold_it(node.func)))
                 # positional moves: only calls that pass positional arguments can break; keyword-only
                 # calls are safe by construction. New required parameters / removed objects: any call.
                 # ponytail: griffe's oneline output does not give the moved parameter's index, so any

@@ -37,6 +37,7 @@ def main():
     exports = contracts.package_exports(a.lib, a.package, a.old, a.search)
     modules = contracts.library_modules(a.lib, a.package, a.old, a.search)
     owner = reach.library_owner(a.lib, a.old, a.search)
+    unchanged = reach.unchanged_members(a.lib, a.old, a.new, a.package, findings, a.search)
     print(f"{a.package} {a.old} -> {a.new}: {len(findings)} API changes")
     rows, total = [], collections.Counter()
     for project in a.projects:
@@ -51,6 +52,8 @@ def main():
                     continue
                 v = rules.decide(s, a.lib, a.old, a.new)
                 status = v.status if v else "needs_review"
+                if status == "needs_review" and reach.name_only(s, unchanged):
+                    status = "name_only"
                 count[status] += 1
                 rows.append({"project": project, "version": found[1], "file": s.file, "line": s.line,
                              "finding": s.finding.describe(), "status": status})

@@ -37,6 +37,16 @@
 - A parameter that became keyword-only breaks only calls that pass enough positional arguments to reach it.
 - `self.method()` is followed through the library's own class hierarchy, and inside nested functions. This finds a break in
   Typer that was missed.
+- A much shorter review list. Over nine library releases it falls from 9,285 lines to 1,634, with every break still found:
+  - A call that does not pass the removed argument is settled whatever the object is: `config.get("X")` against werkzeug's
+    `Headers.get(as_bytes)`.
+  - Plain Python values and standard modules are no longer taken for library objects (`names = []`, `", ".join(x)`,
+    `os.path`), and neither is a keyword on another package's function (`click.option(default=...)`).
+  - The old signature is found after a file moved (urllib3's `request.py`).
+  - 4,105 lines where only the name matches become 148 entries, one per change. `--all` prints every line, and `--json`
+    marks them `name_only`.
+- `functools.partial(read, squeeze=True)` is now a candidate when `read` loses `squeeze`.
+- A constructor's own `cls` argument is no longer mistaken for the implicit one of a class method.
 - README: the evidence now says what each number measures. Earlier tables counted deprecations as breaks.
 - README: a real break it catches (Prefect's CLI rewrite and the script it left broken for 145 days), with the command
   to reproduce it.

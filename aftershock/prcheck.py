@@ -204,7 +204,8 @@ def run(a):
                 failed.append(f"{what.split(' — ')[0]} against {name}: {e}")
                 checks.append((what, name, f"⚠️ **check did not run** — {e}")); what = f"same, `{pkg}`"
                 continue
-            ver = [r for r in rows if r["status"] == "breaks_consumer"]; rev = [r for r in rows if r["status"] == "needs_review"]
+            ver = [r for r in rows if r["status"] == "breaks_consumer"]; rev = [r for r in rows if r["status"] == "needs_review" and not r.get("name_only")]
+            same_name = sum(1 for r in rows if r["status"] == "needs_review" and r.get("name_only"))
             ok = sum(1 for r in rows if r["status"] == "compatible")
             if ver:
                 res = f"❌ **{len(ver)} place{'s' if len(ver) > 1 else ''} break**" + (f", {len(rev)} to look at" if rev else "")
@@ -212,6 +213,8 @@ def run(a):
                 res = f"❓ {len(rev)} place{'s' if len(rev) > 1 else ''} to look at"
             else:
                 res = f"✅ no caller affected" + (f" ({ok} use{'s' if ok != 1 else ''} still valid)" if ok else "")
+            if same_name:
+                res += f"; {same_name} more share only a name with a change"
             checks.append((what, name, res)); what = f"same, `{pkg}`"
             for r in ver[:a.max_lines]:
                 breaks.append(f"`{r['file']}:{r['line']}` — {r['finding']}" + ("" if name.startswith("this") else f"  _(in {name.split(' @')[0]})_"))

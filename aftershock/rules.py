@@ -163,9 +163,11 @@ def signature_breaks(s: Span, lib_root: str, old_ref: str, new_ref: str) -> bool
     parts = f.object_name.split(".")
     if s.names_only:
         return False
-    if f.parameter == "cls" and len(parts) > 1:
+    # `self` or `cls` in first place is filled in by Python; `Parser(cls=dict)` is an ordinary argument
+    implicit = len(parts) > 1 and f.parameter in ("self", "cls") and positional.comes_first(f, lib_root, old_ref, new_ref)
+    if f.parameter == "cls" and implicit:
         return False                                  # a class method became static, or back: no caller passes `cls`
-    if f.parameter in ("self", "cls") and len(parts) > 1 and ("kind was changed" in m or "added as required" in m):
+    if implicit and ("kind was changed" in m or "added as required" in m):
         by_class = any(r.split(".")[-1] == parts[-2] for r in s.receiver.split(","))
         if not by_class:
             return False                              # `x.m()` passes self by itself; only `Class.m(x)` can tell
@@ -205,9 +207,11 @@ def _decide(s: Span, lib_root: str, old_ref: str, new_ref: str) -> Verdict | Non
         unbound = s.receiver.split(".")[-1][:1].isupper() or bool(re.search(r"\((self|cls)\b", s.call))
         safe = "Public object was removed" not in m and not unbound and signature_breaks(s, lib_root, old_ref, new_ref) is False
         return RULE_COMPAT if safe else None
-    if "Public object was removed" not in m and ("Parameter was removed" not in m or s.resolved):
+    if "Public object was removed" not in m:
         b = signature_breaks(s, lib_root, old_ref, new_ref)
-        if b and not s.known:
+        if b and "Parameter was removed" in m and not s.resolved:
+            b = None           # it passes the parameter, but the callee is not traced to the library
+        elif b and not s.known:
             return None        # it would break the library's object, but nothing says this is one
     elif "Public object was removed" in m and "." in s.finding.object_name and s.receiver == "self":
         b = True          # `self.<removed member>` inside the class that lost it

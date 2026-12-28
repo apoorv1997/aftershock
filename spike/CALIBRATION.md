@@ -253,3 +253,35 @@ History, rules only, the same commits and API diffs (`--since 2023-01-01 --max-c
 
 No line became newly broken. 222 lines in click, Flask and Werkzeug went from broken to compatible; each name was imported
 from the library at that commit, and all 222 work. They were deprecations: the commit edited the uses, but nothing failed.
+
+## 2026-12-28 a shorter review list
+
+The same nine releases and projects, rules only. "Name only" lines are listed once per change (`reach.name_only`): the type
+of the object is unknown, and ordinary Python objects or unchanged classes of the library have a member of that name.
+
+| release | review before | review now | name only (entries) | marked broken |
+|---|---|---|---|---|
+| click 8.2.0 | 14 | 12 | 2 (1) | 3 -> 3 |
+| Werkzeug 3.0.0 | 507 | 14 | 139 (5) | 19 -> 19 |
+| Flask 2.3.0 | 23 | 23 | 0 | 4 -> 4 |
+| huggingface_hub 1.0.0 | 241 | 143 | 50 (6) | 39 -> 39 |
+| pydantic 2.0 | 1267 | 987 | 245 (11) | 17 -> 17 |
+| pandas 2.0.0 | 6731 | 401 | 3608 (119) | 2 -> 2 |
+| Jinja 3.1.0 | 3 | 2 | 1 (1) | 26 -> 26 |
+| packaging 22.0 | 21 | 15 | 6 (1) | 8 -> 8 |
+| urllib3 2.0.0 | 478 | 37 | 54 (4) | 3 -> 3 |
+
+The net difference, 3546 lines, was settled or is no longer a candidate. An independent pass over every settled "parameter was removed"
+call found none that passes the parameter by name. The report prints at most ten review lines per change, 935 in all.
+
+marshmallow 3.26.1 -> 4.0.0 (19 projects) was run once these rules were written. Marked broken: 9, all real. Review: 107
+before, 37 now, plus 10 name only, of which 3 were real breaks in marshmallow-jsonapi (`schema_class(context=...)`). Calls
+through a variable now count as review lines: 42 and 5, none of the 5 real. The next fair test needs another release.
+
+A known real break still listed as name only: featuretools `append(..., ignore_index=True)` on pandas 2.0.
+
+History (same commits as above): every library marks the same lines broken. Review: Flask 425 -> 411, fastapi 316 -> 315,
+pydantic 189 -> 178, Werkzeug 815 -> 581, huggingface_hub 182 -> 158, click 9 -> 9. Eight edited lines are no longer listed:
+`parts.append(...)` on lists and `pop` on a dict (Werkzeug, 90% -> 88%), `os.environ.get` (Flask) and `Path.name`
+(huggingface_hub). None used the library's object. This comparison also caught a bug on the way: `FormDataParser(cls=cls)`
+was settled as safe although it passes the removed argument. Prefect's history was not rerun.

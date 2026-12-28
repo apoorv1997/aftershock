@@ -69,11 +69,15 @@ def report(spans, findings, a):
     for s, v in list(zip(ask, verdicts)) + det:
         groups[v.status].append((s, v))
     spans, verdicts = ask + [s for s, _ in det], verdicts + [v for _, v in det]
-    order = ["breaks_consumer", "needs_review", "compatible", "unclear", "not_reached"]
+    unchanged = reach.unchanged_members(a.lib, a.old, a.new, a.package, findings, a.search) if groups["needs_review"] else set()
+    weak = {id(s) for s, _ in groups["needs_review"] if reach.name_only(s, unchanged)}
+    groups["name_only"] = [x for x in groups["needs_review"] if id(x[0]) in weak]
+    groups["needs_review"] = [x for x in groups["needs_review"] if id(x[0]) not in weak]
+    order = ["breaks_consumer", "needs_review", "name_only", "compatible", "unclear", "not_reached"]
     github = getattr(a, "github", False)
     md = getattr(a, "format", "text") == "md"
     titles = {"breaks_consumer": "Verified consequence", "needs_review": "Needs human confirmation",
-              "compatible": "Verified compatible", "unclear": "Evidence insufficient",
+              "name_only": "Only the name matches", "compatible": "Verified compatible", "unclear": "Evidence insufficient",
               "not_reached": "Not actually reached (look-alike)"}
     if md:
         print(f"### aftershock: {a.package} {a.old} → {a.new}\n")
@@ -92,8 +96,22 @@ def report(spans, findings, a):
                 f"{f', {len(repos)} repos' if github else ''})")
         print(f"<details{' open' if status in ('breaks_consumer', 'needs_review') else ''}><summary><b>{head}</b></summary>\n"
               if md else f"{head}:")
-        shown = groups[status] if status in ("breaks_consumer", "needs_review") or not github else groups[status][:5]
+        if status == "name_only" and not a.all:
+            by_change = collections.defaultdict(list)
+            for s, _ in groups[status]:
+                by_change[s.finding.describe()].append(f"{s.file.replace('__', '/', 1) if github else s.file}:{s.line}")
+            for change, places in sorted(by_change.items(), key=lambda x: (len(x[1]), x[0])):
+                more = f" and {len(places) - 3} more" if len(places) > 3 else ""
+                print(f"{'- ' if md else '  '}{change} — {', '.join(places[:3])}{more}")
+            print(f"{chr(10) if md else '  '}The type of the object is unknown here. `--all` lists every line.")
+            print("\n</details>\n" if md else "")
+            continue
+        shown = groups[status] if status in ("breaks_consumer", "needs_review") or a.all else groups[status][:5]
+        listed = collections.Counter()
         for s, v in shown:
+            listed[s.finding.describe()] += 1
+            if status == "needs_review" and not a.all and listed[s.finding.describe()] > 10:
+                continue
             loc = s.file.replace("__", "/", 1) if github else s.file
             how = "rule" if v.input_tokens == 0 and v.break_confidence == 1.0 else f"reach {v.reach:.2f}, break {v.break_choice} ({v.break_confidence:.2f})"
             if md:
@@ -104,6 +122,9 @@ def report(spans, findings, a):
                 if s.guard == "checked" and status == "needs_review":
                     tag = "  [behind a check of the library's version or features]"
                 print(f"      reach={v.reach:.2f}  break={v.break_choice} ({v.break_confidence:.2f}){tag}")
+        for change, n in listed.items():
+            if status == "needs_review" and not a.all and n > 10:
+                print(f"{'- ' if md else '  '}... {n - 10} more lines for {change}")
         if len(shown) < len(groups[status]):
             print(f"{'- ' if md else '  '}... {len(groups[status]) - len(shown)} more")
         print("\n</details>\n" if md else "")
@@ -111,7 +132,7 @@ def report(spans, findings, a):
     print(f"{'_' if md else ''}{len(verdicts)} verifications, {tok} input tokens (~${tok * 0.042 / 1e6:.4f}){'_' if md else ''}")
     if a.json:
         json.dump([{"file": s.file, "line": s.line, "finding": s.finding.describe(), "status": v.status,
-                    "reach": v.reach, "break": v.break_choice, "confidence": v.break_confidence}
+                    "reach": v.reach, "break": v.break_choice, "confidence": v.break_confidence, "name_only": id(s) in weak}
                    for s, v in zip(spans, verdicts)], open(a.json, "w"), indent=1)
     if getattr(a, "explain", False):
         kept = [{"file": s.file, "line": s.line, "finding": s.finding.describe(),
@@ -120,7 +141,7 @@ def report(spans, findings, a):
                 for s, v in zip(spans, verdicts) if v.status == "breaks_consumer" and not (a.no_tests and reach.is_test_path(s.file))]
         review = [{"file": s.file, "line": s.line, "finding": s.finding.describe(),
                    "reason": "reach or confidence in the review band" if v.input_tokens else "budget cap"}
-                  for s, v in zip(spans, verdicts) if v.status == "needs_review" and not (a.no_tests and reach.is_test_path(s.file))]
+                  for s, v in zip(spans, verdicts) if v.status == "needs_review" and id(s) not in weak and not (a.no_tests and reach.is_test_path(s.file))]
         change = {"library": a.package, "old_version": a.old, "new_version": a.new,
                   "findings": sorted({s.finding.describe() for s in spans})[:40],
                   "public_names": sorted(contracts.public_names(a.lib, a.package, a.new, a.search))}
@@ -242,6 +263,7 @@ def main(argv=None):
     s.add_argument("--explain-model", default=None, help="ollama model tag or Claude model id (backend defaults otherwise)")
     s.add_argument("--explain-budget-usd", type=float, default=0.05, help="skip the explanation if its input alone would cost more")
     s.add_argument("--no-tests", action="store_true", help="ignore consumer test code (tests/, test_*.py, conftest.py)")
+    s.add_argument("--all", action="store_true", help="list every line, not only the first few of each kind")
     s.add_argument("--json")
     s.set_defaults(fn=api_impact)
     q = sub.add_parser("named-queries", help="named-query registry contract vs a consumer's call sites")

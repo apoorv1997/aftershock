@@ -1619,7 +1619,7 @@ def test_a_member_of_an_unknown_object_is_never_a_verified_break(tmp_path):
     """, f)
     assert got[5] is got[6] is rules.RULE_BREAK
     assert got[7] is got[10] is rules.RULE_COMPAT             # does not reach `how`: works on any object
-    assert got[8] is got[9] is None
+    assert 8 not in got and got[9] is None                    # a string is never an Index
 
 
 def test_served_lazily_reads_a_fallback_hidden_from_type_checkers():
@@ -1681,3 +1681,141 @@ def test_uses_of_a_name_bound_by_a_fallback_import_are_not_verified(tmp_path):
         old()
     """, f)
     assert got[7] is rules.SKIPPED and got[8] is rules.RULE_BREAK
+
+
+def test_a_removed_parameter_that_is_not_passed_is_settled_for_any_object(tmp_path):
+    """werkzeug dropped `Headers.get(as_bytes)`; `config.get("X")` works whatever `config` is."""
+    from aftershock import rules
+    f = contracts.Finding("pkg/m.py", 2, "Headers.get(as_bytes)", "Parameter was removed")
+    got = _decided(tmp_path, "class Headers:\n    def get(self, key, default=None, as_bytes=False): ...\n",
+                   "class Headers:\n    def get(self, key, default=None): ...\n", """
+        def f(config, more):
+            config.get("X", 1)
+            config.get("X", 1, True)
+            config.get("X", as_bytes=True)
+            config.get(*more)
+    """, f)
+    assert got == {3: rules.RULE_COMPAT, 4: None, 5: None, 6: None}
+
+
+def test_plain_python_values_are_not_library_objects(tmp_path):
+    """pandas dropped `Series.append` and `ExcelWriter.path`; lists, strings, loggers and `os.path` are not involved."""
+    (tmp_path / "a.py").write_text(textwrap.dedent("""
+        import os, logging
+        log = logging.getLogger("x")
+        def f(rows, frame):
+            names = []
+            names.append(1)
+            [].append(1)
+            os.path.join("a")
+            log.append(1)
+            rows.append(1)
+            mixed = []
+            mixed = frame
+            mixed.append(1)
+            for item in frame:
+                item.append(1)
+            list = frame.make
+            made = list()
+            made.append(1)
+    """))
+    fs = [contracts.Finding("pkg/m.py", 1, n, "Public object was removed") for n in ("Series.append", "Writer.path")]
+    assert {s.line for s in reach.candidates(tmp_path, fs)} == {10, 13, 15, 18}
+
+
+def test_a_keyword_on_another_packages_function_is_not_a_use(tmp_path):
+    (tmp_path / "a.py").write_text("import typer\ntyper.confirm('ok', default=True)\nprint(1, default=2)\nkw = dict(default=1)\n")
+    f = contracts.Finding("pkg/m.py", 1, "FieldInfo.__init__(default)", "Parameter was removed")
+    spans = reach.candidates(tmp_path, [f])
+    assert [(s.line, s.renamed) for s in spans] == [(4, True)]      # the dict may be passed on as **kwargs
+
+
+def test_the_old_signature_is_found_after_the_file_moved(tmp_path):
+    """urllib3 2.0 moved `request.py` to `_request_methods.py`, and griffe reports the new path."""
+    from aftershock import rules
+    src = "class Methods:\n    def request(self, method, url, fields=None): ...\n"
+    lib, old, new = _lib(tmp_path, {"pkg/request.py": src},
+                         {"pkg/request.py": None, "pkg/_methods.py": src.replace("url, fields", "url, body=None, fields")})
+    c = tmp_path / "c"; c.mkdir()
+    (c / "a.py").write_text("def f(client):\n    client.request('GET', '/')\n    client.request('GET', '/', {})\n")
+    f = contracts.Finding("pkg/_methods.py", 2, "Methods.request(fields)", "Positional parameter was moved")
+    assert {s.line: rules.decide(s, lib, old, new) for s in reach.candidates(c, [f])} == {2: rules.RULE_COMPAT, 3: None}
+
+
+def test_a_line_that_shares_only_a_name_is_grouped_not_hidden(tmp_path, capsys):
+    """pandas dropped `PythonParser.columns` while `DataFrame.columns` stayed: `x.columns` alone shows nothing. A method
+    only the changed class has stays a line of its own, and so does a use of the class itself."""
+    from aftershock import cli
+    old = "class Parser:\n    columns = 1\n    def rare(self): ...\n    def append(self): ...\nclass Frame:\n    columns = 2\n"
+    new = "class Parser: ...\nclass Frame:\n    columns = 2\nclass Added:\n    def rare(self): ...\n"      # a new class proves nothing
+    lib = _lib_with_two_versions(tmp_path, old, new)
+    c = tmp_path / "c"; c.mkdir()
+    (c / "a.py").write_text("from pkg.m import Parser\ndef f(x):\n" + "    x.columns\n" * 5 + "    x.rare()\n    x.append()\n    Parser.columns\n")
+    fs = [contracts.Finding("pkg/m.py", 1, f"Parser.{n}", "Public object was removed") for n in ("columns", "rare", "append")]
+    unchanged = reach.unchanged_members(lib, "old", "new", "pkg", fs)
+    weak = {s.line for s in reach.candidates(c, fs) if reach.name_only(s, unchanged)}
+    assert weak == {3, 4, 5, 6, 7, 9}
+    cli.main(["api-impact", "--lib", lib, "--package", "pkg", "--old", "old", "--new", "new", "--consumer", str(c), "--json", str(tmp_path / "o.json")])
+    out = capsys.readouterr().out
+    assert "Only the name matches (6 in" in out and "a.py:3, a.py:4, a.py:5 and 2 more" in out
+    import json
+    rows = json.loads((tmp_path / "o.json").read_text())
+    assert {r["line"] for r in rows if r["name_only"]} == weak and any(r["line"] == 8 and not r["name_only"] for r in rows)
+
+
+def test_a_long_review_list_shows_ten_lines_per_change(tmp_path, capsys):
+    from aftershock import cli
+    lib = _lib_with_two_versions(tmp_path, "class Extra:\n    def rare(self): ...\n", "class Extra: ...\n")
+    c = tmp_path / "c"; c.mkdir()
+    (c / "a.py").write_text("def f(x):\n" + "    x.rare()\n" * 14)
+    args = ["api-impact", "--lib", lib, "--package", "pkg", "--old", "old", "--new", "new", "--consumer", str(c)]
+    cli.main(args)
+    out = capsys.readouterr().out
+    assert out.count("a.py:") == 10 and "... 4 more lines for pkg.m.Extra.rare" in out
+    cli.main(args + ["--all"])
+    assert capsys.readouterr().out.count("a.py:") == 14
+
+
+def test_a_keyword_handed_on_to_the_changed_function_is_kept(tmp_path):
+    """`functools.partial(read, squeeze=True)` fails once `read` drops `squeeze`."""
+    (tmp_path / "a.py").write_text("import functools\nfrom functools import partial\nfrom pkg.m import read\n"
+                                   "functools.partial(read, squeeze=True)\npartial(read, squeeze=True)\npartial(other, squeeze=True)\n")
+    f = contracts.Finding("pkg/m.py", 1, "read(squeeze)", "Parameter was removed")
+    assert [(s.line, s.renamed) for s in reach.candidates(tmp_path, [f])] == [(4, False), (5, False)]
+
+
+def test_a_variable_that_may_hold_the_changed_class_is_not_name_only(tmp_path):
+    """marshmallow-jsonapi calls `schema_class(context=...)`, broken by marshmallow 4.0; `parser.add_argument` is no such thing."""
+    (tmp_path / "a.py").write_text("def helper(context): ...\ndef f(self, schema_class, parser):\n    schema_class(context=1)\n"
+                                   "    self.factory(context=1)\n    parser.add_argument(context=1)\n    helper(context=1)\n")
+    f = contracts.Finding("pkg/m.py", 1, "Schema.__init__(context)", "Parameter was removed")
+    got = {s.line: reach.name_only(s) for s in reach.candidates(tmp_path, [f])}
+    assert got == {3: False, 4: False, 5: True}
+
+
+def test_a_constructors_own_cls_argument_is_not_the_implicit_one(tmp_path):
+    """werkzeug 1b00618e removed `FormDataParser(cls=...)`, an ordinary argument that callers do pass."""
+    from aftershock import rules
+    f = contracts.Finding("pkg/m.py", 2, "Parser.__init__(cls)", "Parameter was removed")
+    got = _decided(tmp_path, "class Parser:\n    def __init__(self, size=1, cls=None): ...\n", "class Parser:\n    def __init__(self, size=1): ...\n",
+                   "from pkg.m import Parser\nParser(cls=dict)\nParser(1)\nParser(1, dict)\n", f)
+    assert got == {2: rules.RULE_BREAK, 3: rules.RULE_COMPAT, 4: rules.RULE_BREAK}
+
+
+def test_a_change_in_the_librarys_own_tests_is_name_only_unless_imported(tmp_path):
+    (tmp_path / "a.py").write_text("from pkg.tests.test_sql import Mixin\ndef f(signal):\n    signal.connect(1)\n    Mixin.connect(1)\n")
+    f = contracts.Finding("pkg/tests/test_sql.py", 1, "Mixin.connect", "Public object was removed")
+    assert {s.line: reach.name_only(s) for s in reach.candidates(tmp_path, [f])} == {3: True, 4: False}
+
+
+def test_only_a_few_compatible_lines_are_printed(tmp_path, capsys):
+    from aftershock import cli
+    lib = _lib_with_two_versions(tmp_path, "def go(a, b=1): ...\n", "def go(a): ...\n")
+    c = tmp_path / "c"; c.mkdir()
+    (c / "a.py").write_text("from pkg.m import go\n" + "go(1)\n" * 9)
+    args = ["api-impact", "--lib", lib, "--package", "pkg", "--old", "old", "--new", "new", "--consumer", str(c)]
+    cli.main(args)
+    out = capsys.readouterr().out
+    assert out.count("a.py:") == 5 and "... 4 more" in out
+    cli.main(args + ["--all"])
+    assert capsys.readouterr().out.count("a.py:") == 9

@@ -7,6 +7,7 @@ question here, so this path never calls it."""
 from __future__ import annotations
 
 import ast
+import functools
 import subprocess
 
 from .contracts import Finding
@@ -53,8 +54,15 @@ def find_def(tree, object_name: str):
     return (impl or defs or [None])[-1]
 
 
+@functools.lru_cache(maxsize=4096)
 def _def_at(lib_root: str, ref: str, path: str, object_name: str):
     src = subprocess.run(["git", "-C", lib_root, "show", f"{ref}:{path}"], capture_output=True, text=True).stdout
+    if not src and "." in object_name:
+        # the file moved between the versions: use the one file that defines this class, if there is only one
+        found = subprocess.run(["git", "-C", lib_root, "grep", "-lE", rf"^class {object_name.split('.')[0]} *[(:]", ref, "--", "*.py"],
+                               capture_output=True, text=True).stdout.split()
+        if len(found) == 1:
+            src = subprocess.run(["git", "-C", lib_root, "show", found[0]], capture_output=True, text=True).stdout
     if not src:
         return None
     try:
@@ -67,6 +75,12 @@ def _passed_by_position(fn, object_name: str) -> list[str]:
     """Positional parameters a caller fills in: a method's own `self` or `cls` is not one of them."""
     names = [a.arg for a in fn.args.posonlyargs + fn.args.args]
     return names[1:] if "." in object_name and names[:1] in (["self"], ["cls"]) else names
+
+
+def comes_first(finding: Finding, lib_root: str, *refs: str) -> bool:
+    """Is the finding's parameter the first one of its method in any of these versions?"""
+    fns = (_def_at(lib_root, ref, finding.path, finding.object_name) for ref in refs)
+    return any(fn is not None and [a.arg for a in fn.args.posonlyargs + fn.args.args][:1] == [finding.parameter] for fn in fns)
 
 
 def positional_params(lib_root: str, ref: str, path: str, object_name: str) -> list[str] | None:
