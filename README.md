@@ -100,7 +100,7 @@ jobs:
   aftershock:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 }          # both versions are needed
       - uses: apoorv1997/aftershock@main
         with: { package: mypkg, search: src }
@@ -109,9 +109,9 @@ jobs:
 **A dependency:** which lines would break if you moved from Werkzeug 2.3.7 to 3.0.0?
 
 ```yaml
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { path: app }
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { repository: pallets/werkzeug, path: werkzeug, fetch-depth: 0 }
       - uses: apoorv1997/aftershock@main
         with: { package: werkzeug, search: src, lib: werkzeug, old: "2.3.7", new: "3.0.0", consumer: app }
