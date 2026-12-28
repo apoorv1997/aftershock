@@ -1935,3 +1935,20 @@ def test_comparing_versions_never_runs_the_package(tmp_path):
     with pytest.raises(contracts.DiffFailed):
         contracts.griffe_findings("pkg", "old", "HEAD", cwd=lib, strict=True)
     assert not ran.exists()
+
+
+def test_check_from_python_agrees_with_the_command(tmp_path, capsys):
+    import json
+    import aftershock
+    from aftershock import cli
+    args = _upgrade(tmp_path)
+    (tmp_path / "bad" / "b.py").write_text("def f(x):\n    x.append(1)\n"); (tmp_path / "bad" / "test_b.py").write_text("from pkg.m import gone\n")
+    got = aftershock.check("pkg", old="old", new="new", lib=args[2], consumer=tmp_path / "bad")
+    assert capsys.readouterr().out == "" and [(x.file, x.line, x.breaks) for x in got] == [("a.py", 1, True), ("a.py", 2, True)]
+    cli.main(args + [str(tmp_path / "bad"), "--no-tests", "--json", str(tmp_path / "o.json")])
+    rows = json.loads((tmp_path / "o.json").read_text())
+    assert {(r["file"], r["line"], r["finding"], r["status"], r["name_only"]) for r in rows} == {(x.file, x.line, x.change, x.status, x.name_only) for x in got}
+    assert len(aftershock.check("pkg", old="old", new="new", lib=args[2], consumer=tmp_path / "bad", tests=True)) == 3
+    assert aftershock.check("pkg", old="new", new="new", lib=args[2], consumer=tmp_path / "bad") == []
+    with pytest.raises(aftershock.DiffFailed):
+        aftershock.check("pkg", old="old", new="new", lib=args[2], consumer=tmp_path / "typo")

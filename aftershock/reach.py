@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import guards
-from .contracts import Finding
+from .contracts import DiffFailed, Finding
 
 SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", "build", "dist"}
 
@@ -123,6 +123,12 @@ def _py_files(root: pathlib.Path):
     for p in root.rglob("*.py"):
         if not any(part in SKIP_DIRS for part in p.parts):
             yield p
+
+
+def require_python(tree: str | pathlib.Path) -> None:
+    """A mistyped path has no callers either: say that nothing was checked."""
+    if next(_py_files(pathlib.Path(tree)), None) is None:
+        raise DiffFailed(f"no Python files under {tree}")
 
 
 def _callee(node: ast.Call) -> str:

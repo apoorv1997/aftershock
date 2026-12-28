@@ -53,6 +53,7 @@
   They now stop with exit code 2.
 - Comparing two versions never runs the package. griffe imported one that existed only in compiled form, which a pull
   request could have used to run code in CI.
+- `aftershock.check(...)` runs the check from Python and returns the lines.
 - A GitHub Action (`action.yml`): job summary, broken lines marked on the pull request, no token or API key.
 - README: the evidence now says what each number measures. Earlier tables counted deprecations as breaks.
 - README: a real break it catches (Prefect's CLI rewrite and the script it left broken for 145 days), with the command

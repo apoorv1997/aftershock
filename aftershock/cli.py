@@ -14,15 +14,9 @@ from . import rules, budget, config_contract, contracts, evidence, explain as ex
 OK, BREAKS, NOT_CHECKED = 0, 1, 2      # exit codes
 
 
-def require_python(tree):
-    """A mistyped path has no callers either: say that nothing was checked."""
-    if next(reach._py_files(pathlib.Path(tree)), None) is None:
-        raise contracts.DiffFailed(f"no Python files under {tree}")
-
-
 def api_impact(a):
     if a.consumer and not a.github:
-        require_python(a.consumer)
+        reach.require_python(a.consumer)
     elif not a.consumer and not a.github:
         raise contracts.DiffFailed("give --consumer or --github")
     findings = contracts.griffe_findings(a.package, a.old, a.new, cwd=a.lib, search=a.search, strict=True)
@@ -176,7 +170,7 @@ def report(spans, findings, a) -> bool:
 
 def named_queries_cmd(a):
     contracts.require_refs(a.lib, a.old, a.new)
-    require_python(a.consumer)
+    reach.require_python(a.consumer)
     old = named_queries.registry(a.lib, a.old, a.src)
     new = named_queries.registry(a.lib, a.new, a.src)
     if not new and old:

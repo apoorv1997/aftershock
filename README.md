@@ -82,6 +82,20 @@ aftershock pr-check --estate ~/.config/aftershock/estate.json --repo my-lib --pr
 Spend caps: `--budget-usd` per run (default $0.02; skipped spans are reported for review, never guessed) and
 `AFTERSHOCK_MAX_SPEND_USD` across runs (default $1), tracked in `~/.cache/aftershock/spend.jsonl`.
 
+## From Python
+
+```python
+import aftershock
+
+lines = aftershock.check("werkzeug", old="2.3.7", new="3.0.0", lib="../werkzeug", search="src", consumer="../my-app")
+for line in lines:
+    if line.breaks:
+        print(f"{line.file}:{line.line}  {line.change}")
+```
+
+`check` uses the rules only and prints nothing. Each `Line` has a `status` (`breaks_consumer`, `needs_review` or `compatible`)
+and `name_only`. It raises `aftershock.DiffFailed` when the check could not run, so an empty list means nothing is affected.
+
 ## In CI
 
 Every command exits **0** when nothing breaks, **1** when a line verifiably breaks and **2** when the check did not run (a
@@ -233,6 +247,7 @@ aftershock/contracts.py        griffe wrapper, Finding, re-export map, library m
 aftershock/reach.py            AST candidates: imports and re-exports, receivers, aliases, scopes, ambiguity
 aftershock/rules.py            the one deterministic router (CLI and benchmarks share it); inheritance and still-bound checks
 aftershock/guards.py           code that already handles both versions: version checks, caught imports
+aftershock/api.py              `aftershock.check`, the same check from Python
 aftershock/action.py           the GitHub Action: job summary, marks on the pull request, exit code
 aftershock/positional.py       signature rules: moved, newly required, kind-changed, removed-and-passed-positionally
 aftershock/verify.py           optional model claims (reach, break) with calibrated thresholds; review on any failure
