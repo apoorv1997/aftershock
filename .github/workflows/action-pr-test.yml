@@ -1,0 +1,29 @@
+name: action on a pull request (temporary test)
+on: pull_request
+permissions: { contents: read }
+jobs:
+  aftershock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: apoorv1997/aftershock@main
+        with: { package: aftershock }
+  build:                              # release.yml's build and hand-off, without the publish step
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - run: pip install build twine
+      - run: python -m build
+      - run: twine check dist/*
+      - uses: actions/upload-artifact@v7
+        with: { name: dist, path: dist/ }
+  handoff:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: dist, path: dist/ }
+      - run: ls -l dist && test -f dist/*.whl && test -f dist/*.tar.gz

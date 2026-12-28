@@ -263,15 +263,7 @@ def library_modules(lib_root: str, package: str, ref: str, search: str | None = 
     return out
 
 
-def commits_behind(lib_root: str, old_ref: str, new_ref: str, path: str) -> tuple[int, int]:
-    """(commits on old_ref not in new_ref, commits on new_ref not in old_ref) that touch `path`.
 
-    A signature diff sees API changes only; a branch whose copy of a library is *behind* the trunk
-    also lacks every behavioural fix made since. Reported as a lag, not a finding."""
-    def count(rng):
-        r = subprocess.run(["git", "-C", lib_root, "rev-list", "--count", rng, "--", path], capture_output=True, text=True)
-        return int(r.stdout.strip() or 0)
-    return count(f"{new_ref}..{old_ref}"), count(f"{old_ref}..{new_ref}")
 
 
 def public_names(lib_root: str, package: str, ref: str, search: str | None = None) -> set[str]:
