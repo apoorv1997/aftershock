@@ -47,6 +47,13 @@
     marks them `name_only`.
 - `functools.partial(read, squeeze=True)` is now a candidate when `read` loses `squeeze`.
 - A constructor's own `cls` argument is no longer mistaken for the implicit one of a class method.
+- Exit codes: 0 when nothing breaks, 1 when a line verifiably breaks, 2 when the check did not run. Every command used to
+  exit 0 on a break, so **a scheduled `pr-check` can now fail**; `--exit-zero` keeps it reporting only.
+- A mistyped `--consumer`, a `--lib` that is not a repository and a version that is not fetched used to report "0 affected".
+  They now stop with exit code 2.
+- Comparing two versions never runs the package. griffe imported one that existed only in compiled form, which a pull
+  request could have used to run code in CI.
+- A GitHub Action (`action.yml`): job summary, broken lines marked on the pull request, no token or API key.
 - README: the evidence now says what each number measures. Earlier tables counted deprecations as breaks.
 - README: a real break it catches (Prefect's CLI rewrite and the script it left broken for 145 days), with the command
   to reproduce it.

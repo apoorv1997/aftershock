@@ -1,6 +1,9 @@
 """The smallest checks that fail if the deterministic layers break. No network."""
+import os
 import pathlib
 import textwrap
+
+import pytest
 
 from aftershock import config_contract, contracts, evidence, reach
 
@@ -159,13 +162,14 @@ def test_named_query_contract_rules(tmp_path: pathlib.Path):
     assert v == {(2, "breaks_consumer"), (3, "compatible"), (4, "needs_review"), (5, "breaks_consumer")}
 
 
-def test_named_queries_absent_registry_is_not_a_total_removal(capsys):
+def test_named_queries_absent_registry_is_not_a_total_removal(capsys, monkeypatch):
     from aftershock import cli
     import types
     a = types.SimpleNamespace(lib=".", old="x", new="y", src="nope", consumer=".", no_tests=True)
     cli.named_queries = types.SimpleNamespace(registry=lambda lib, ref, src: {"q": None} if ref == "x" else {},
                                               diff=None, call_sites=None, verify=None)
-    cli.named_queries_cmd(a)
+    monkeypatch.setattr(cli.contracts, "require_refs", lambda *a: None)
+    assert cli.named_queries_cmd(a) == cli.NOT_CHECKED
     assert "ABSENT" in capsys.readouterr().out
 
 
@@ -1819,3 +1823,115 @@ def test_only_a_few_compatible_lines_are_printed(tmp_path, capsys):
     assert out.count("a.py:") == 5 and "... 4 more" in out
     cli.main(args + ["--all"])
     assert capsys.readouterr().out.count("a.py:") == 9
+
+
+# --- exit codes and the GitHub Action ---
+
+def _upgrade(tmp_path):
+    """A library that drops `gone`, and code that calls it."""
+    lib = _lib_with_two_versions(tmp_path, "def go(a): ...\ndef gone(): ...\n", "def go(a): ...\n")
+    for name, text in (("bad", "from pkg.m import gone\ngone()\n"), ("good", "from pkg.m import go\ngo(1)\n")):
+        (tmp_path / name).mkdir(); (tmp_path / name / "a.py").write_text(text)
+    return ["api-impact", "--lib", lib, "--package", "pkg", "--old", "old", "--new", "new", "--consumer"]
+
+
+def test_exit_code_tells_a_break_from_a_clean_result(tmp_path):
+    from aftershock import cli
+    args = _upgrade(tmp_path)
+    assert cli.main(args + [str(tmp_path / "bad")]) == 1
+    assert cli.main(args + [str(tmp_path / "bad"), "--exit-zero"]) == 0
+    assert cli.main(args + [str(tmp_path / "good")]) == 0
+
+
+def test_a_check_that_could_not_run_exits_2_and_never_looks_clean(tmp_path, capsys):
+    from aftershock import cli
+    args = _upgrade(tmp_path); good = str(tmp_path / "good")
+    swap = lambda flag, value: [value if i and args[i - 1] == flag else x for i, x in enumerate(args)]
+    (tmp_path / "empty").mkdir()
+    for bad in (args + [str(tmp_path / "typo")], args + [str(tmp_path / "empty")], swap("--old", "v9") + [good],
+                swap("--package", "typo") + [good], swap("--lib", str(tmp_path / "empty")) + [good]):
+        assert cli.main(bad) == 2 and cli.main(bad + ["--exit-zero"]) == 2
+        assert "Affected" not in capsys.readouterr().out
+
+
+def test_a_crash_exits_2_not_1(monkeypatch):
+    from aftershock import cli
+    monkeypatch.setattr(cli, "main", lambda: 1 / 0)
+    with pytest.raises(SystemExit) as e:
+        cli.entry()
+    assert e.value.code == 2
+
+
+def test_pr_check_reads_exit_1_as_a_break_not_a_crash(tmp_path):
+    from aftershock import prcheck
+    row = '[{"status": "breaks_consumer"}]'
+    ran = _fake_cie(tmp_path, f"open(sys.argv[sys.argv.index('--json') + 1], 'w').write({row!r}); sys.exit(1)\n")
+    assert prcheck.api_impact(ran, ".", "pkg", "", "a", "b", ".", 0)[1] == [{"status": "breaks_consumer"}]
+
+
+def _action(monkeypatch, capsys, cwd, **env):
+    from aftershock import action
+    monkeypatch.chdir(cwd)
+    for k in [k for k in os.environ if k.startswith(("AFTERSHOCK_", "GITHUB_"))]:
+        monkeypatch.delenv(k)
+    for k, v in {"GITHUB_STEP_SUMMARY": cwd / "summary.md", "GITHUB_OUTPUT": cwd / "output", "AFTERSHOCK_PACKAGE": "pkg", **env}.items():
+        monkeypatch.setenv(k, str(v))
+    return action.main(), capsys.readouterr().out
+
+
+def test_action_checks_an_upgrade_and_marks_the_lines(tmp_path, monkeypatch, capsys):
+    lib = _upgrade(tmp_path)[2]
+    env = dict(AFTERSHOCK_LIB=lib, AFTERSHOCK_OLD="old", AFTERSHOCK_NEW="new")
+    code, out = _action(monkeypatch, capsys, tmp_path, AFTERSHOCK_CONSUMER="bad", **env)
+    assert code == 1 and "::error file=bad/a.py,line=1,title=aftershock::pkg.m.gone" in out
+    assert "bad" not in (tmp_path / "summary.md").read_text() and "`a.py:1`" in (tmp_path / "summary.md").read_text()
+    assert (tmp_path / "output").read_text() == "breaks=2\nreview=0\n"
+    code, out = _action(monkeypatch, capsys, tmp_path, AFTERSHOCK_CONSUMER="bad", AFTERSHOCK_FAIL_ON_BREAK="false", **env)
+    assert code == 0 and "::warning file=bad/a.py,line=1" in out and "::error" not in out
+    assert _action(monkeypatch, capsys, tmp_path, AFTERSHOCK_CONSUMER="good", **env)[0] == 0
+    code, out = _action(monkeypatch, capsys, tmp_path, AFTERSHOCK_CONSUMER="typo", AFTERSHOCK_FAIL_ON_BREAK="false", **env)
+    assert code == 2 and "::error title=aftershock did not run::" in out
+
+
+def test_action_compares_a_pull_request_with_its_base(tmp_path, monkeypatch, capsys):
+    """Both checkouts work: GitHub's merge commit, and the branch itself while the base has moved on."""
+    root = tmp_path / "r"; root.mkdir()
+    git = lambda *a: _git(root, *a).strip()
+    git("init", "-q", "-b", "main")
+    _write(root, {"pkg/__init__.py": "", "pkg/m.py": "def go(): ...\ndef gone(): ...\ndef other(): ...\n", "app.py": "from pkg.m import gone, other\n"})
+    git("add", "-A"); git("commit", "-qm", "one"); git("checkout", "-qb", "pr")
+    _write(root, {"pkg/m.py": "def go(): ...\ndef other(): ...\n"}); git("commit", "-qam", "drop gone")
+    head = git("rev-parse", "HEAD")
+    git("checkout", "-q", "main"); _write(root, {"notes.txt": "x"}); git("add", "-A"); git("commit", "-qm", "base moves on")
+    base = git("rev-parse", "HEAD"); git("merge", "-q", "--no-ff", "-m", "merge", "pr"); merge = git("rev-parse", "HEAD")
+    for commit in (merge, head):
+        git("checkout", "-q", commit)
+        code, out = _action(monkeypatch, capsys, root, AFTERSHOCK_BASE_SHA=base, GITHUB_SHA=merge)
+        assert code == 1 and out.count("::error file=app.py,line=1") == 1
+    code, out = _action(monkeypatch, capsys, root, GITHUB_SHA=merge)
+    assert code == 2 and "not a pull request" in out
+    code, out = _action(monkeypatch, capsys, root, AFTERSHOCK_BASE_SHA="0" * 40, GITHUB_SHA=merge)
+    assert code == 2 and "fetch-depth: 0" in out
+
+
+def test_action_does_not_let_a_file_name_start_a_command(tmp_path, monkeypatch, capsys):
+    lib = _upgrade(tmp_path)[2]
+    (tmp_path / "odd").mkdir(); (tmp_path / "odd" / "x\n::warning::hi,line=9.py").write_text("from pkg.m import gone\n")
+    code, out = _action(monkeypatch, capsys, tmp_path, AFTERSHOCK_LIB=lib, AFTERSHOCK_OLD="old", AFTERSHOCK_NEW="new", AFTERSHOCK_CONSUMER="odd")
+    stop = out.index("::stop-commands::"); token = out[stop:].split("::")[2].split("\n")[0]
+    after = out[out.index(f"::{token}::", stop + 40):]
+    assert code == 1 and "\n::warning" not in after and "x%0A%3A%3Awarning%3A%3Ahi%2Cline=9.py" in after
+
+
+def test_comparing_versions_never_runs_the_package(tmp_path):
+    """A pull request can swap the source for a compiled file; griffe would import that one."""
+    import py_compile
+    ran = tmp_path / "ran"
+    lib = _lib_with_two_versions(tmp_path, "def go(a): ...\n", f"open({str(ran)!r}, 'w')\ndef go(): ...\n")
+    evil = tmp_path / "evil.py"; evil.write_text(f"open({str(ran)!r}, 'w')\ndef go(): ...\n")
+    _git(lib, "rm", "-rq", "pkg"); py_compile.compile(str(evil), str(pathlib.Path(lib) / "pkg.pyc"))
+    _git(lib, "add", "-Af"); _git(lib, "commit", "-qm", "compiled")
+    contracts.griffe_findings("pkg", "old", "new", cwd=lib, strict=True)
+    with pytest.raises(contracts.DiffFailed):
+        contracts.griffe_findings("pkg", "old", "HEAD", cwd=lib, strict=True)
+    assert not ran.exists()

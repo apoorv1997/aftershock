@@ -1,0 +1,65 @@
+name: aftershock
+description: Find the exact lines a Python API change breaks, in this repository or in code that uses a library.
+author: Apoorv Bankey
+branding: { icon: activity, color: red }
+inputs:
+  package:
+    description: The Python package whose API is compared, e.g. `click`.
+    required: true
+  search:
+    description: The directory that holds the package, e.g. `src`. Leave empty when it is at the top.
+    default: ""
+  lib:
+    description: The repository that holds the package. Check another one out with fetch-depth 0 to test an upgrade.
+    default: "."
+  old:
+    description: The version to compare from. On a pull request it defaults to the base.
+    default: ""
+  new:
+    description: The version to compare to.
+    default: HEAD
+  consumer:
+    description: The code to check.
+    default: "."
+  tests:
+    description: Set to `true` to check test files too.
+    default: "false"
+  fail-on-break:
+    description: Set to `false` to report without failing. A check that could not run always fails.
+    default: "true"
+outputs:
+  breaks:
+    description: How many lines break.
+    value: ${{ steps.check.outputs.breaks }}
+  review:
+    description: How many lines are left for a person.
+    value: ${{ steps.check.outputs.review }}
+runs:
+  using: composite
+  steps:
+    - id: python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+        update-environment: false      # leave the caller's own Python alone
+    - id: check
+      shell: bash
+      env:
+        PYTHON: ${{ steps.python.outputs.python-path }}
+        ACTION_PATH: ${{ github.action_path }}
+        AFTERSHOCK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        AFTERSHOCK_PACKAGE: ${{ inputs.package }}
+        AFTERSHOCK_SEARCH: ${{ inputs.search }}
+        AFTERSHOCK_LIB: ${{ inputs.lib }}
+        AFTERSHOCK_OLD: ${{ inputs.old }}
+        AFTERSHOCK_NEW: ${{ inputs.new }}
+        AFTERSHOCK_CONSUMER: ${{ inputs.consumer }}
+        AFTERSHOCK_TESTS: ${{ inputs.tests }}
+        AFTERSHOCK_FAIL_ON_BREAK: ${{ inputs.fail-on-break }}
+      run: |
+        venv="$RUNNER_TEMP/aftershock-venv"
+        if [ ! -x "$venv/bin/aftershock" ]; then
+          "$PYTHON" -m venv "$venv"
+          "$venv/bin/pip" install --quiet --disable-pip-version-check "$ACTION_PATH"
+        fi
+        "$venv/bin/python" -P -m aftershock.action

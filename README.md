@@ -82,6 +82,44 @@ aftershock pr-check --estate ~/.config/aftershock/estate.json --repo my-lib --pr
 Spend caps: `--budget-usd` per run (default $0.02; skipped spans are reported for review, never guessed) and
 `AFTERSHOCK_MAX_SPEND_USD` across runs (default $1), tracked in `~/.cache/aftershock/spend.jsonl`.
 
+## In CI
+
+Every command exits **0** when nothing breaks, **1** when a line verifiably breaks and **2** when the check did not run (a
+version that is not fetched, a mistyped path). Lines left for a person never fail a build. `--exit-zero` reports without
+failing, but a check that did not run still exits 2. `config-contract` only lists keys, so it never exits 1.
+
+The GitHub Action writes the report to the job summary and marks each broken line on the pull request. It uses the rules
+only: no API key and no token, and it reads the code of both sides without running it.
+
+**Your own package:** does this pull request break a caller elsewhere in the repository?
+
+```yaml
+on: pull_request
+permissions: { contents: read }
+jobs:
+  aftershock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }          # both versions are needed
+      - uses: apoorv1997/aftershock@main
+        with: { package: mypkg, search: src }
+```
+
+**A dependency:** which lines would break if you moved from Werkzeug 2.3.7 to 3.0.0?
+
+```yaml
+      - uses: actions/checkout@v4
+        with: { path: app }
+      - uses: actions/checkout@v4
+        with: { repository: pallets/werkzeug, path: werkzeug, fetch-depth: 0 }
+      - uses: apoorv1997/aftershock@main
+        with: { package: werkzeug, search: src, lib: werkzeug, old: "2.3.7", new: "3.0.0", consumer: app }
+```
+
+On Flask-Login 0.6.2 the second one marks the four lines that Werkzeug 3.0.0 broke. Test files are skipped unless
+`tests: true`; `fail-on-break: false` only reports. `@main` follows development: pin a commit if you need it to stay put.
+
 ## What a report means
 
 | mark | meaning |
@@ -195,6 +233,7 @@ aftershock/contracts.py        griffe wrapper, Finding, re-export map, library m
 aftershock/reach.py            AST candidates: imports and re-exports, receivers, aliases, scopes, ambiguity
 aftershock/rules.py            the one deterministic router (CLI and benchmarks share it); inheritance and still-bound checks
 aftershock/guards.py           code that already handles both versions: version checks, caught imports
+aftershock/action.py           the GitHub Action: job summary, marks on the pull request, exit code
 aftershock/positional.py       signature rules: moved, newly required, kind-changed, removed-and-passed-positionally
 aftershock/verify.py           optional model claims (reach, break) with calibrated thresholds; review on any failure
 aftershock/fix.py              proposed fixes: keyword rewrite, moved import, analogy from the change's own edits

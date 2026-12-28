@@ -101,10 +101,21 @@ class DiffFailed(RuntimeError):
     """griffe could not compare the two versions."""
 
 
+def require_refs(repo: str, *refs: str) -> None:
+    """Raise DiffFailed unless every ref is a commit in this repository: a missing version must not read as "no change"."""
+    for ref in refs:
+        r = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], capture_output=True, text=True)
+        if r.returncode:
+            raise DiffFailed(f"{ref} is not a commit in {repo}: {r.stderr.strip()[-200:] or 'fetch it first (GitHub Actions: fetch-depth: 0)'}")
+
+
 def griffe_findings(package: str, old_ref: str, new_ref: str, cwd: str, search: str | None = None,
                     timeout: float | None = None, strict: bool = False) -> list[Finding]:
     """With `strict`, a griffe crash raises DiffFailed rather than looking like "nothing changed"."""
-    cmd = [_griffe_exe(), "check", package, "-a", old_ref, "-b", new_ref, "-f", "oneline", "--no-color"]
+    if strict:
+        require_refs(cwd, old_ref, new_ref)
+    cmd = [_griffe_exe(), "check", package, "-a", old_ref, "-b", new_ref, "-f", "oneline", "--no-color",
+           "--no-inspection"]      # read source only: griffe would import a package that exists only in compiled form
     if search:
         cmd += ["-s", search]
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)

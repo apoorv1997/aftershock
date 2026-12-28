@@ -36,7 +36,7 @@ model = ["typesafe-sdk"]         # model judgement for spans the rules cannot de
 explain = ["anthropic"]          # only for --explain-backend anthropic; template and ollama backends need nothing
 
 [project.scripts]
-aftershock = "aftershock.cli:main"
+aftershock = "aftershock.cli:entry"
 
 [tool.hatch.build.targets.wheel]
 packages = ["aftershock"]

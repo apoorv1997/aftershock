@@ -12,3 +12,32 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install -e ".[${{ matrix.extras }}]"
       - run: python -m pytest -q tests   # rule-level tests only; no network, no TYPESAFE_API_KEY
+  action:                           # the GitHub Action itself, on a small library that drops a function
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make a library with two versions
+        run: |
+          mkdir -p demo/lib/src/pkg demo/broken demo/fine && cd demo
+          printf 'from pkg import gone\ngone()\n' > broken/app.py
+          printf 'from pkg import kept\nkept()\n' > fine/app.py
+          cd lib && git init -q && git config user.email ci@example.com && git config user.name ci
+          printf 'def kept(): ...\ndef gone(): ...\n' > src/pkg/__init__.py && git add -A && git commit -qm one && git tag v1
+          printf 'def kept(): ...\n' > src/pkg/__init__.py && git commit -qam two && git tag v2
+      - id: broken
+        uses: ./
+        continue-on-error: true
+        with: { package: pkg, search: src, lib: demo/lib, old: v1, new: v2, consumer: demo/broken }
+      - id: fine
+        uses: ./
+        continue-on-error: true
+        with: { package: pkg, search: src, lib: demo/lib, old: v1, new: v2, consumer: demo/fine }
+      - id: unchecked
+        uses: ./
+        continue-on-error: true
+        with: { package: pkg, search: src, lib: demo/lib, old: v1, new: v2, consumer: demo/typo, fail-on-break: "false" }
+      - name: A break fails, valid code passes, and a check that did not run fails
+        env:
+          GOT: ${{ steps.broken.outcome }} ${{ steps.broken.outputs.breaks }} ${{ steps.fine.outcome }} ${{ steps.fine.outputs.breaks }} ${{ steps.unchecked.outcome }}
+        run: echo "$GOT" && [ "$GOT" = "failure 2 success 0 failure" ]

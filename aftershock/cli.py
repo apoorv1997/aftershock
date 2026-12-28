@@ -4,16 +4,28 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import pathlib
 import sys
+import traceback
 
 from . import rules, budget, config_contract, contracts, evidence, explain as explain_mod, named_queries, positional, prcheck, reach, routes as routes_mod, verify
 
 
+OK, BREAKS, NOT_CHECKED = 0, 1, 2      # exit codes
+
+
+def require_python(tree):
+    """A mistyped path has no callers either: say that nothing was checked."""
+    if next(reach._py_files(pathlib.Path(tree)), None) is None:
+        raise contracts.DiffFailed(f"no Python files under {tree}")
+
+
 def api_impact(a):
-    try:
-        findings = contracts.griffe_findings(a.package, a.old, a.new, cwd=a.lib, search=a.search, strict=True)
-    except contracts.DiffFailed as e:
-        sys.exit(f"aftershock: {e}")
+    if a.consumer and not a.github:
+        require_python(a.consumer)
+    elif not a.consumer and not a.github:
+        raise contracts.DiffFailed("give --consumer or --github")
+    findings = contracts.griffe_findings(a.package, a.old, a.new, cwd=a.lib, search=a.search, strict=True)
     exports = contracts.package_exports(a.lib, a.package, a.old, a.search)
     print(f"Contract diff {a.package} {a.old} -> {a.new}: {len(findings)} findings")
     pkg_dir = f"{a.search + '/' if a.search else ''}{a.package}"
@@ -23,7 +35,7 @@ def api_impact(a):
               f"in those are invisible to a signature diff; this report covers API changes only")
     consumer = a.consumer
     if getattr(a, "github", False):
-        import pathlib, tempfile
+        import tempfile
         from . import github_reach
         consumer = a.consumer or tempfile.mkdtemp(prefix="aftershock-github-")
         print(f"GitHub code search (throttled to 10/min) -> {consumer}")
@@ -43,11 +55,12 @@ def api_impact(a):
     if a.no_verify:
         for s in spans:
             print(f"  {s.file}:{s.line}  {s.finding.describe()}")
-        return
-    report(spans, findings, a)
+        return OK
+    return BREAKS if report(spans, findings, a) else OK
 
 
-def report(spans, findings, a):
+def report(spans, findings, a) -> bool:
+    """Print the report. True when a line verifiably breaks."""
     # positional moves and newly-required parameters are decided by signature rules, never by the model
     det, ask = [], []
     for s in spans:
@@ -158,17 +171,20 @@ def report(spans, findings, a):
                 import time as _time
                 f.write(json.dumps({"ts": _time.strftime("%Y-%m-%dT%H:%M:%S"), "label": f"explain {a.package} {ex.model}",
                                     "tokens": ex.input_tokens + ex.output_tokens, "usd": round(ex.usd, 6)}) + "\n")
+    return bool(groups["breaks_consumer"])
 
 
 def named_queries_cmd(a):
+    contracts.require_refs(a.lib, a.old, a.new)
+    require_python(a.consumer)
     old = named_queries.registry(a.lib, a.old, a.src)
     new = named_queries.registry(a.lib, a.new, a.src)
     if not new and old:
         print(f"Registry directory {a.src} is ABSENT at {a.new} ({len(old)} queries at {a.old}): the branch "
               f"predates the registry or moved it — not a removal of every query. Rebase it and re-run.")
-        return
+        return NOT_CHECKED
     if not old and not new:
-        print(f"No named queries found under {a.src} at either ref; check --src."); return
+        print(f"No named queries found under {a.src} at either ref; check --src."); return NOT_CHECKED
     changes = named_queries.diff(old, new)
     print(f"Named-query contract {a.old} -> {a.new}: {len(old)} -> {len(new)} queries, {len(changes)} changes")
     for ch in changes:
@@ -206,6 +222,7 @@ def named_queries_cmd(a):
             print(f"  ... {len(vs) - 8} more")
         print()
     print("no model calls: this contract is fully deterministic")
+    return BREAKS if any(v.status == "breaks_consumer" for v in verdicts) else OK
 
 
 def config_cmd(a):
@@ -219,6 +236,9 @@ def config_cmd(a):
 
 
 def routes_cmd(a):
+    contracts.require_refs(a.lib, a.old, a.new)
+    if a.consumer and not pathlib.Path(a.consumer).is_dir():
+        raise contracts.DiffFailed(f"no directory {a.consumer}")
     old = routes_mod.routes(a.lib, a.old, a.search, a.package)
     new = routes_mod.routes(a.lib, a.new, a.search, a.package)
     d = routes_mod.diff(old, new)
@@ -227,7 +247,7 @@ def routes_cmd(a):
         note = "" if routes_mod.matchable(r.path) else "   [one segment: include_router prefix unknown, not matched]"
         print(f"  removed  {r.method.upper():8s} {r.path}   ({r.file}:{r.line} {r.function}){note}")
     if not a.consumer:
-        return
+        return OK
     hits = routes_mod.consumers(a.consumer, [r.path for r in d["removed"]], tuple(a.ext.split(",")))
     broken = {p: h for p, h in hits.items() if h}
     print(f"\nConsumer {a.consumer}: {sum(len(h) for h in broken.values())} lines still name a removed route "
@@ -236,6 +256,8 @@ def routes_cmd(a):
         for f, ln, code in hits.get(r.path, []):
             print(f"  {f}:{ln}  {r.method.upper()} {r.path}  |  {code}")
     print("\nno model calls: this contract is fully deterministic")
+    # a constant that nothing uses names the route but does not call it
+    return BREAKS if any("[stale constant" not in code for h in hits.values() for _, _, code in h) else OK
 
 
 def main(argv=None):
@@ -289,9 +311,25 @@ def main(argv=None):
     k.add_argument("--budget-usd", type=float, default=0.02); k.add_argument("--max-lines", type=int, default=12)
     k.add_argument("--aftershock", default=sys.argv[0]); k.add_argument("--python", help="unused; accepted so older commands still run")
     k.set_defaults(fn=prcheck.run)
+    for command in (s, q, r, k):
+        command.add_argument("--exit-zero", action="store_true", help="exit 0 even when something breaks (a check that did not run still exits 2)")
     a = p.parse_args(argv)
-    a.fn(a)
+    try:
+        code = a.fn(a) or OK
+    except contracts.DiffFailed as e:
+        print(f"aftershock: {e}", file=sys.stderr)
+        return NOT_CHECKED
+    return OK if code == BREAKS and getattr(a, "exit_zero", False) else code
+
+
+def entry():
+    """The command line. A crash exits 2, so it is never taken for a break (Python's own exit code for a crash is 1)."""
+    try:
+        sys.exit(main())
+    except Exception:
+        traceback.print_exc()
+        sys.exit(NOT_CHECKED)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    entry()

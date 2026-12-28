@@ -116,8 +116,8 @@ def api_impact(aftershock, lib, pkg, search, old, new, consumer, budget):
                        capture_output=True, text=True)
     text = r.stdout
     try:
-        # a successful run always writes the JSON (an empty list when nothing is affected)
-        if r.returncode or not os.path.getsize(out):
+        # a run that finished always writes the JSON (an empty list when nothing is affected) and exits 0, or 1 on a break
+        if r.returncode not in (0, 1) or not os.path.getsize(out):
             tail = (r.stderr.strip().splitlines() or ["no output"])[-1][:160]
             raise CheckFailed(f"`aftershock api-impact` exited {r.returncode}: {tail}")
         m = re.search(r"Contract diff .*?: (\d+) findings", text)
@@ -417,6 +417,7 @@ def run(a):
     print(f"\n[verdict] {word} breaks={n_break} looks={n_look} checks={len(checks)} failed={len(failed)}")
     for f_ in failed:
         print(f"[check failed] {f_}", file=sys.stderr)
+    code = 1 if n_break else (2 if failed else 0)
     existing = sh("gh", "api", f"repos/{me['slug']}/issues/{a.pr}/comments", "--jq", f'.[] | select(.body | startswith("{MARK}")) | .id').strip().splitlines() if (a.post or a.only_breaks) else []
     if a.only_breaks and not n_break and failed:             # unchecked is not clean: keep any earlier comment, fail the run
         print("[kept earlier comment, if any: a check did not run]")
@@ -425,10 +426,10 @@ def run(a):
         for cid in existing:
             sh("gh", "api", "-X", "DELETE", f"repos/{me['slug']}/issues/comments/{cid}")
             print(f"[removed earlier comment {cid}: nothing breaks]")
-        return
+        return 0
     if a.post and not checks:
         print("\n[not posted: nothing to say for this PR]")
-        return
+        return code
     if a.post or a.only_breaks:
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
             f.write(body); path = f.name
@@ -439,3 +440,4 @@ def run(a):
             sh("gh", "pr", "comment", str(a.pr), "-R", me["slug"], "--body-file", path, check=True)
             print("\n[posted]")
         os.unlink(path)
+    return code
