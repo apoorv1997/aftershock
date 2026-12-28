@@ -116,7 +116,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 }          # both versions are needed
-      - uses: apoorv1997/aftershock@main
+      - uses: apoorv1997/aftershock@v0.1.1
         with: { package: mypkg, search: src }
 ```
 
@@ -127,12 +127,12 @@ jobs:
         with: { path: app }
       - uses: actions/checkout@v7
         with: { repository: pallets/werkzeug, path: werkzeug, fetch-depth: 0 }
-      - uses: apoorv1997/aftershock@main
+      - uses: apoorv1997/aftershock@v0.1.1
         with: { package: werkzeug, search: src, lib: werkzeug, old: "2.3.7", new: "3.0.0", consumer: app }
 ```
 
 On Flask-Login 0.6.2 the second one marks the four lines that Werkzeug 3.0.0 broke. Test files are skipped unless
-`tests: true`; `fail-on-break: false` only reports. `@main` follows development: pin a commit if you need it to stay put.
+`tests: true`; `fail-on-break: false` only reports.
 
 ## What a report means
 
